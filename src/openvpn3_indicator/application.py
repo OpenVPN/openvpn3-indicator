@@ -59,6 +59,7 @@ from openvpn3_indicator.dialogs.configuration import construct_configuration_sel
 from openvpn3_indicator.dialogs.notification import show_error_dialog, show_warning_notification, show_info_notification
 from openvpn3_indicator.status import get_status_icon, get_status_description, get_status_class, get_status_marker, get_aggregate_icon
 from openvpn3_indicator.worker import Worker
+from openvpn3_indicator.following_bus import FollowingBus
 
 
 #TODO: Which input slots should not be stored ? (OTPs, etc.)
@@ -273,7 +274,7 @@ class Application(Gtk.Application):
             arg0='org.kde.StatusNotifierWatcher',
         )
 
-        self.dbus = dbus.SystemBus()
+        self.dbus = FollowingBus(dbus.SystemBus())
         self.config_manager = openvpn3.ConfigurationManager(self.dbus)
         self.session_manager = openvpn3.SessionManager(self.dbus)
         self.session_manager.SessionManagerCallback(self.on_session_manager_event)
@@ -525,38 +526,31 @@ class Application(Gtk.Application):
     def fetch_sessions(self, old_sessions, old_configs):
         # Worker thread: only talks to the OpenVPN 3 services.  The current
         # state is passed in and the result is applied by apply_sessions().
+        # Sessions and configurations are fetched independently: the session
+        # list must stay right even while the configuration manager cannot be
+        # reached, otherwise a session that is gone stays in the menu.
         new_sessions = dict()
+        new_session_config_refs = dict()
         for session in self.session_manager.FetchAvailableSessions():
             session_id = str(session.GetPath())
             if session_id in old_sessions:
-                new_sessions[session_id] = old_sessions[session_id]
-                continue
-            # Bind session_id per callback; a plain lambda in a loop would
-            # report every session's events under the last session's id.
-            # Subscribing enables log forwarding on the session, a blocking
-            # call like any other, hence it happens here.
-            try:
-                session.StatusChangeCallback(
-                    lambda major, minor, message, session_id=session_id: self.on_session_event(session_id, major, minor, message))
-            except dbus.exceptions.DBusException as excp:
-                self.warning(f'Cannot subscribe to the events of session {session_id}, retrying later: {excp}')
-                continue
+                session = old_sessions[session_id]
+            else:
+                # Bind session_id per callback; a plain lambda in a loop would
+                # report every session's events under the last session's id.
+                # Subscribing enables log forwarding on the session, a blocking
+                # call like any other, hence it happens here.
+                try:
+                    session.StatusChangeCallback(
+                        lambda major, minor, message, session_id=session_id: self.on_session_event(session_id, major, minor, message))
+                except dbus.exceptions.DBusException as excp:
+                    self.warning(f'Cannot subscribe to the events of session {session_id}, retrying later: {excp}')
+                    continue
             new_sessions[session_id] = session
-        new_configs = dict()
-        for config in self.config_manager.FetchAvailableConfigs():
-            config_id = str(config.GetPath())
-            new_configs[config_id] = old_configs.get(config_id, config)
-        new_config_names = dict()
-        for config_id, config in new_configs.items():
-            new_config_names[config_id] = str(config.GetConfigName())
-        new_config_sessions = dict()
-        new_session_configs = dict()
-        for config_id, config_name in new_config_names.items():
-            new_config_sessions[config_id] = list()
-            for session_id in self.session_manager.LookupConfigName(config_name):
-                session_id = str(session_id)
-                new_config_sessions[config_id].append(session_id)
-                new_session_configs[session_id] = config_id
+            try:
+                new_session_config_refs[session_id] = (str(session.GetProperty('config_path')), str(session.GetProperty('config_name')))
+            except dbus.exceptions.DBusException as excp:
+                self.warning(f'Configuration of session {session_id} is not available: {excp}')
         new_session_statuses = dict()
         for session_id, session in new_sessions.items():
             try:
@@ -574,14 +568,27 @@ class Application(Gtk.Application):
                     'minor' : openvpn3.StatusMinor.UNSET,
                     'message' : '',
                 }
-        return {
+        result = {
             'sessions': new_sessions,
-            'configs': new_configs,
-            'config_names': new_config_names,
-            'config_sessions': new_config_sessions,
-            'session_configs': new_session_configs,
+            'session_config_refs': new_session_config_refs,
             'session_statuses': new_session_statuses,
+            'configs': None,
+            'config_names': None,
         }
+        try:
+            new_configs = dict()
+            for config in self.config_manager.FetchAvailableConfigs():
+                config_id = str(config.GetPath())
+                new_configs[config_id] = old_configs.get(config_id, config)
+            new_config_names = dict()
+            for config_id, config in new_configs.items():
+                new_config_names[config_id] = str(config.GetConfigName())
+            result['configs'] = new_configs
+            result['config_names'] = new_config_names
+        except (dbus.exceptions.DBusException, RuntimeError) as excp:
+            # RuntimeError: the openvpn3 module could not ping the manager.
+            self.warning(f'Configuration list refresh failed, keeping the known configurations: {excp}')
+        return result
 
     def release_sessions(self, sessions):
         # Worker thread.  Unsubscribing disables log forwarding on the session
@@ -601,11 +608,29 @@ class Application(Gtk.Application):
         if result is not None:
             def status_keys(statuses):
                 return dict([ (session_id, (status['major'], status['minor'])) for session_id, status in statuses.items() ])
+            if result['configs'] is not None:
+                new_configs = result['configs']
+                new_config_names = result['config_names']
+            else:
+                new_configs = self.configs
+                new_config_names = self.config_names
+            new_name_configs = dict([(value, key) for key, value in new_config_names.items()])
+            # A session belongs to the configuration it was started from, or
+            # to the one with the same name if that configuration was
+            # re-imported meanwhile.
+            new_session_configs = dict()
+            new_config_sessions = dict([(config_id, list()) for config_id in new_configs])
+            for session_id, (config_path, config_name) in result['session_config_refs'].items():
+                config_id = config_path if config_path in new_configs else new_name_configs.get(config_name, None)
+                if config_id is None:
+                    continue
+                new_session_configs[session_id] = config_id
+                new_config_sessions[config_id].append(session_id)
             changed = (
                 set(result['sessions']) != set(self.sessions)
-                or result['config_names'] != self.config_names
-                or result['config_sessions'] != self.config_sessions
-                or result['session_configs'] != self.session_configs
+                or new_config_names != self.config_names
+                or new_config_sessions != self.config_sessions
+                or new_session_configs != self.session_configs
                 or status_keys(result['session_statuses']) != status_keys(self.session_statuses)
             )
             new_session_ids = set(result['sessions']) - set(self.sessions)
@@ -613,11 +638,11 @@ class Application(Gtk.Application):
             if removed_sessions:
                 self.submit('Session release', self.release_sessions, removed_sessions)
             self.sessions = result['sessions']
-            self.configs = result['configs']
-            self.config_names = result['config_names']
-            self.name_configs = dict([(value, key) for key,value in self.config_names.items()])
-            self.config_sessions = result['config_sessions']
-            self.session_configs = result['session_configs']
+            self.configs = new_configs
+            self.config_names = new_config_names
+            self.name_configs = new_name_configs
+            self.config_sessions = new_config_sessions
+            self.session_configs = new_session_configs
             self.session_statuses = result['session_statuses']
 
             self.debug(f'Configs: {sorted(self.configs.keys())}')
@@ -1109,7 +1134,8 @@ class Application(Gtk.Application):
         if config is None:
             return
         self.submit(f'Connect Config {config_id}', self.start_session, config,
-            done=lambda _result: self.settings.set_string('most-recent-configuration-id', config_id))
+            done=lambda _result: self.settings.set_string('most-recent-configuration-id', config_id),
+            failed=self.invalidate_sessions)
 
     def start_session(self, config):
         # Worker thread.  The new session is picked up by the refresh that the
@@ -1133,7 +1159,9 @@ class Application(Gtk.Application):
         session = self.sessions.get(session_id, None)
         if session is None:
             return
-        self.submit(f'{description} {session_id}', getattr(session, method_name))
+        # A failure usually means the session is gone or its backend died;
+        # refresh so that the menu shows the real state again.
+        self.submit(f'{description} {session_id}', getattr(session, method_name), failed=self.invalidate_sessions)
 
     def action_session_connect(self, _object, session_id):
         self.submit_session_action('Connect Session', session_id, 'Connect')
