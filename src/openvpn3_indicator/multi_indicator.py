@@ -310,15 +310,17 @@ class MultiIndicator():
 
     def verify_registration(self, bus_unique_name, registered_items):
         # registered_items: the watcher's RegisteredStatusNotifierItems.  Hosts
-        # format the entries differently (GNOME: "name@path", KDE: "namepath"),
-        # so just look for our bus name together with the object path.  Poke
-        # the slots that should be visible but are not registered.
+        # format the entries differently: the GNOME extension lists what was
+        # passed to RegisterStatusNotifierItem, which for libappindicator is
+        # the object path alone, KDE lists "<bus name><path>" and others
+        # "<bus name>@<path>".  Poke the slots that should be visible but are
+        # not registered.
         registered_items = [ str(item) for item in registered_items ]
         for index, sub in enumerate(self._sub_indicators):
             if sub.get_status() != AppIndicator3.IndicatorStatus.ACTIVE:
                 continue
             path = self.object_path(index)
-            if any(bus_unique_name in item and path in item for item in registered_items):
+            if any(item == path or (bus_unique_name in item and path in item) for item in registered_items):
                 continue
             logging.warning(f'Indicator slot {index} is not registered with the StatusNotifierWatcher, retrying')
             self.poke_registration(index)

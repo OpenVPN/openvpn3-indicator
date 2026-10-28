@@ -35,6 +35,7 @@ gi.require_version('Gtk', '3.0')
 from gi.repository import GLib, GObject, Gtk, Gio
 
 import dbus
+import dbus.mainloop.glib
 from dbus.mainloop.glib import DBusGMainLoop
 try:
     gi.require_version('AyatanaAppIndicator3', '0.1')
@@ -57,6 +58,7 @@ from openvpn3_indicator.dialogs.credentials import CredentialsUserInput, constru
 from openvpn3_indicator.dialogs.configuration import construct_configuration_select_dialog, construct_configuration_import_dialog, construct_configuration_remove_dialog
 from openvpn3_indicator.dialogs.notification import show_error_dialog, show_warning_notification, show_info_notification
 from openvpn3_indicator.status import get_status_icon, get_status_description, get_status_class, get_status_marker, get_aggregate_icon
+from openvpn3_indicator.worker import Worker
 
 
 #TODO: Which input slots should not be stored ? (OTPs, etc.)
@@ -74,6 +76,12 @@ DEFAULT_SESSION_NAME = gettext.gettext('UNKNOWN')
 INDICATOR_MODE_SINGLE = 'single'
 INDICATOR_MODE_PER_SESSION = 'per-session'
 INDICATOR_MODES = (INDICATOR_MODE_SINGLE, INDICATOR_MODE_PER_SESSION)
+
+class ConfigValidationError(Exception):
+    """An imported configuration was rejected by the configuration manager."""
+
+def dbus_error_message(excp):
+    return re.sub(r'^.*GDBus.Error:[^\s]*', '', excp.get_dbus_message()).strip()
 
 ###
 #
@@ -184,12 +192,22 @@ class Application(Gtk.Application):
     def verify_registration(self):
         # Every slot that should be visible must be listed by the watcher;
         # libappindicator does not retry a failed registration by itself.
+        # The watcher lives in the shell, which must not be able to stall
+        # this application, so ask asynchronously.
         try:
-            watcher = self.session_bus.get_object('org.kde.StatusNotifierWatcher', '/StatusNotifierWatcher')
+            # Resolves the name owner through the bus daemon and raises when
+            # there is no watcher, as while the screen is locked.
+            watcher = self.session_bus.get_object('org.kde.StatusNotifierWatcher', '/StatusNotifierWatcher', introspect=False)
             properties = dbus.Interface(watcher, dbus_interface='org.freedesktop.DBus.Properties')
-            registered = properties.Get('org.kde.StatusNotifierWatcher', 'RegisteredStatusNotifierItems', timeout=5)
+            properties.Get('org.kde.StatusNotifierWatcher', 'RegisteredStatusNotifierItems',
+                reply_handler=self.on_registered_items,
+                error_handler=lambda excp: self.debug(f'Cannot read the registered items of the StatusNotifierWatcher: {excp}'),
+                timeout=5)
         except dbus.exceptions.DBusException as excp:
             self.debug(f'Cannot read the registered items of the StatusNotifierWatcher: {excp}')
+
+    def on_registered_items(self, registered):
+        if not hasattr(self, 'multi_indicator'):
             return
         # libappindicator exports the items on the shared GDBus session
         # connection, which has a different unique name than dbus-python's
@@ -221,7 +239,11 @@ class Application(Gtk.Application):
         self.info(f'Startup')
         self.startup_activation_pending = True
         GLib.idle_add(self.on_startup_activation_done)
+        # Every call to the OpenVPN 3 services runs on a worker thread, see
+        # Worker and submit().
+        dbus.mainloop.glib.threads_init()
         DBusGMainLoop(set_as_default=True)
+        self.worker = Worker('openvpn3')
 
         bus = dbus.Bus()
         self.session_bus = bus
@@ -256,38 +278,10 @@ class Application(Gtk.Application):
         self.session_manager = openvpn3.SessionManager(self.dbus)
         self.session_manager.SessionManagerCallback(self.on_session_manager_event)
 
-        # Detect if the config manager version is v21 or newer
-        # TODO: This can be simplified once the openvpn3 module provides
-        #       a version query API
-        self.manager_version = 0
-        cmgr_obj = self.dbus.get_object('net.openvpn.v3.configuration','/net/openvpn/v3/configuration')
-        cmgr_prop = dbus.Interface(cmgr_obj, dbus_interface='org.freedesktop.DBus.Properties')
-        cmgr_peer = dbus.Interface(cmgr_obj, dbus_interface='org.freedesktop.DBus.Peer')
+        # Presume all features are available until the version check in the
+        # worker thread has finished.
         self.manager_version = 9999
-        try:
-            cmgr_peer.Ping()
-            try:
-                cmgr_version = str(cmgr_prop.Get('net.openvpn.v3.configuration','version'))
-            except dbus.exceptions.DBusException:
-                self.debug(f'Waiting for backend to start')
-                time.sleep(0.5)
-                cmgr_version = str(cmgr_prop.Get('net.openvpn.v3.configuration','version'))
-            if cmgr_version.startswith('git:'):
-                # development version: presume all features are available
-                # and use a high version number
-                pass
-            elif cmgr_version.startswith('v'):
-                # Version identifiers may cary a "release label",
-                # like v19_beta, v22_dev
-                self.manager_version = int(re.split(r'[^0-9]', cmgr_version[1:], 1)[0])
-        except:
-            self.debug(traceback.format_exc())
-            self.warning(f'Backend version check failed')
-        if self.manager_version < MANAGER_VERSION_MINIMUM:
-            self.error(f'You are using version {self.manager_version} of OpenVPN3 software which is not supported. Consider an upgrade to a newer version. We recommend version {MANAGER_VERSION_RECOMMENDED}.', notify=True)
-        elif self.manager_version < MANAGER_VERSION_RECOMMENDED:
-            self.warning(f'You are using version {self.manager_version} of OpenVPN3 software. Consider an upgrade to a newer version. We recommend version {MANAGER_VERSION_RECOMMENDED}.', notify=True)
-        self.debug(f'Running with manager version {self.manager_version}')
+        self.submit('Backend version check', self.detect_manager_version, done=self.on_manager_version)
 
         self.credential_store = CredentialStore()
         if self.clear_secret_storage:
@@ -318,6 +312,7 @@ class Application(Gtk.Application):
 
         self.last_invalid = time.monotonic()
         self.invalid_sessions = True
+        self.session_fetch_running = False
         self.invalid_ui = True
 
         self.startup_config_id = None
@@ -340,6 +335,36 @@ class Application(Gtk.Application):
 
         self.schedule_source = GLib.timeout_add(1000, self.on_schedule)
         self.hold()
+
+    def detect_manager_version(self):
+        # Worker thread.  Detect if the config manager version is v21 or newer
+        # TODO: This can be simplified once the openvpn3 module provides
+        #       a version query API
+        cmgr_obj = self.dbus.get_object('net.openvpn.v3.configuration','/net/openvpn/v3/configuration')
+        cmgr_prop = dbus.Interface(cmgr_obj, dbus_interface='org.freedesktop.DBus.Properties')
+        cmgr_peer = dbus.Interface(cmgr_obj, dbus_interface='org.freedesktop.DBus.Peer')
+        cmgr_peer.Ping()
+        try:
+            cmgr_version = str(cmgr_prop.Get('net.openvpn.v3.configuration','version'))
+        except dbus.exceptions.DBusException:
+            self.debug(f'Waiting for backend to start')
+            time.sleep(0.5)
+            cmgr_version = str(cmgr_prop.Get('net.openvpn.v3.configuration','version'))
+        if cmgr_version.startswith('v'):
+            # Version identifiers may cary a "release label",
+            # like v19_beta, v22_dev
+            return int(re.split(r'[^0-9]', cmgr_version[1:], 1)[0])
+        # development version ("git:..."): presume all features are available
+        # and use a high version number
+        return 9999
+
+    def on_manager_version(self, version):
+        self.manager_version = version
+        if version < MANAGER_VERSION_MINIMUM:
+            self.error(f'You are using version {version} of OpenVPN3 software which is not supported. Consider an upgrade to a newer version. We recommend version {MANAGER_VERSION_RECOMMENDED}.', notify=True)
+        elif version < MANAGER_VERSION_RECOMMENDED:
+            self.warning(f'You are using version {version} of OpenVPN3 software. Consider an upgrade to a newer version. We recommend version {MANAGER_VERSION_RECOMMENDED}.', notify=True)
+        self.debug(f'Running with manager version {version}')
 
     def on_status_notifier_watcher_owner_changed(self, name, old_owner, new_owner):
         old_owner = str(old_owner)
@@ -472,83 +497,146 @@ class Application(Gtk.Application):
         self.multi_indicator.update()
         self.invalid_ui = False
 
-    def refresh_sessions(self):
-        if self.invalid_sessions:
-            new_session_ids = set()
-            try:
-                new_sessions = dict()
-                for session in self.session_manager.FetchAvailableSessions():
-                    session_id = str(session.GetPath())
-                    if session_id not in self.sessions:
-                        new_sessions[session_id] = session
-                        session.StatusChangeCallback(lambda major, minor, message: self.on_session_event(session_id, major, minor, message))
-                        new_session_ids.add(session_id)
-                    else:
-                        new_sessions[session_id] = self.sessions[session_id]
-                new_configs = dict()
-                for config in self.config_manager.FetchAvailableConfigs():
-                    config_id = str(config.GetPath())
-                    if config_id not in self.configs:
-                        new_configs[config_id] = config
-                    else:
-                        new_configs[config_id] = self.configs[config_id]
-                new_config_names = dict()
-                for config_id, config in new_configs.items():
-                    config_name = str(config.GetConfigName())
-                    new_config_names[config_id] = config_name
-                new_config_sessions = dict()
-                new_session_configs = dict()
-                for config_id, config_name in new_config_names.items():
-                    new_config_sessions[config_id] = list()
-                    for session_id in self.session_manager.LookupConfigName(config_name):
-                        session_id = str(session_id)
-                        new_config_sessions[config_id].append(session_id)
-                        new_session_configs[session_id] = config_id
-                new_session_statuses = dict()
-                for session_id, session in new_sessions.items():
-                    status = session.GetStatus()
-                    new_session_statuses[session_id] = {
-                        'major' : openvpn3.StatusMajor(status['major']),
-                        'minor' : openvpn3.StatusMinor(status['minor']),
-                        'message' : str(status['message']),
-                    }
-                def status_keys(statuses):
-                    return dict([ (session_id, (status['major'], status['minor'])) for session_id, status in statuses.items() ])
-                changed = (
-                    set(new_sessions) != set(self.sessions)
-                    or new_config_names != self.config_names
-                    or new_config_sessions != self.config_sessions
-                    or new_session_configs != self.session_configs
-                    or status_keys(new_session_statuses) != status_keys(self.session_statuses)
-                )
-                self.sessions = new_sessions
-                self.configs = new_configs
-                self.config_names = new_config_names
-                self.name_configs = dict([(value, key) for key,value in new_config_names.items()])
-                self.config_sessions = new_config_sessions
-                self.session_configs = new_session_configs
-                self.session_statuses = new_session_statuses
+    def submit(self, description, function, *args, done=None, failed=None):
+        # Run a call to the OpenVPN 3 services on the worker thread, never on
+        # the main loop: it can block for minutes while a backend is dying.
+        # done(result) or failed(exception) is called back on the main loop;
+        # a failure is always logged.
+        def on_failed(excp):
+            self.warning(f'{description} failed: {excp}')
+            if failed is not None:
+                failed(excp)
+        self.worker.submit(function, *args, done=done, failed=on_failed)
 
-                self.debug(f'Configs: {sorted(self.configs.keys())}')
-                self.debug(f'Sessions: {sorted(self.sessions.keys())}')
-                self.debug(f'Config names: {self.config_names}')
-                self.debug(f'Config sessions: {self.config_sessions}')
-                self.debug(f'Session configs: {self.session_configs}')
-                self.debug(f'Session statuses: {self.session_statuses}')
-                self.invalid_sessions = False
-                if changed:
-                    self.invalid_ui = True
-            except: #TODO: Catch only expected exceptions
+    def invalidate_sessions(self, _result=None):
+        self.invalid_sessions = True
+
+    def refresh_sessions(self):
+        if self.session_fetch_running:
+            # invalid_sessions stays set, so the next schedule tick starts
+            # another fetch once the running one has finished.
+            return
+        self.session_fetch_running = True
+        self.invalid_sessions = False
+        self.submit('Session list refresh', self.fetch_sessions, dict(self.sessions), dict(self.configs),
+            done=self.apply_sessions,
+            failed=lambda excp: self.apply_sessions(None))
+
+    def fetch_sessions(self, old_sessions, old_configs):
+        # Worker thread: only talks to the OpenVPN 3 services.  The current
+        # state is passed in and the result is applied by apply_sessions().
+        new_sessions = dict()
+        for session in self.session_manager.FetchAvailableSessions():
+            session_id = str(session.GetPath())
+            if session_id in old_sessions:
+                new_sessions[session_id] = old_sessions[session_id]
+                continue
+            # Bind session_id per callback; a plain lambda in a loop would
+            # report every session's events under the last session's id.
+            # Subscribing enables log forwarding on the session, a blocking
+            # call like any other, hence it happens here.
+            try:
+                session.StatusChangeCallback(
+                    lambda major, minor, message, session_id=session_id: self.on_session_event(session_id, major, minor, message))
+            except dbus.exceptions.DBusException as excp:
+                self.warning(f'Cannot subscribe to the events of session {session_id}, retrying later: {excp}')
+                continue
+            new_sessions[session_id] = session
+        new_configs = dict()
+        for config in self.config_manager.FetchAvailableConfigs():
+            config_id = str(config.GetPath())
+            new_configs[config_id] = old_configs.get(config_id, config)
+        new_config_names = dict()
+        for config_id, config in new_configs.items():
+            new_config_names[config_id] = str(config.GetConfigName())
+        new_config_sessions = dict()
+        new_session_configs = dict()
+        for config_id, config_name in new_config_names.items():
+            new_config_sessions[config_id] = list()
+            for session_id in self.session_manager.LookupConfigName(config_name):
+                session_id = str(session_id)
+                new_config_sessions[config_id].append(session_id)
+                new_session_configs[session_id] = config_id
+        new_session_statuses = dict()
+        for session_id, session in new_sessions.items():
+            try:
+                status = session.GetStatus()
+                new_session_statuses[session_id] = {
+                    'major' : openvpn3.StatusMajor(status['major']),
+                    'minor' : openvpn3.StatusMinor(status['minor']),
+                    'message' : str(status['message']),
+                }
+            except dbus.exceptions.DBusException as excp:
+                # One session with a dead backend must not hide the others.
+                self.warning(f'Status of session {session_id} is not available: {excp}')
+                new_session_statuses[session_id] = {
+                    'major' : openvpn3.StatusMajor.UNSET,
+                    'minor' : openvpn3.StatusMinor.UNSET,
+                    'message' : '',
+                }
+        return {
+            'sessions': new_sessions,
+            'configs': new_configs,
+            'config_names': new_config_names,
+            'config_sessions': new_config_sessions,
+            'session_configs': new_session_configs,
+            'session_statuses': new_session_statuses,
+        }
+
+    def release_sessions(self, sessions):
+        # Worker thread.  Unsubscribing disables log forwarding on the session
+        # with a blocking call; the openvpn3 module does it from __del__ too,
+        # so the objects are dropped here and not on the main loop.
+        for session in sessions:
+            try:
+                session.StatusChangeCallback(None)
+            except Exception:
                 self.debug(traceback.format_exc())
-                self.warning(f'Session list refresh failed')
-            for session_id in new_session_ids:
-                session_status = self.session_statuses[session_id]
-                self.on_session_event(session_id, session_status['major'], session_status['minor'], session_status['message'])
-            for session_id, dialog in list(self.session_dialogs.items()):
-                if session_id not in self.sessions:
-                    dialog.destroy()
-                    if session_id not in self.sessions:
-                        del self.session_dialogs[session_id]
+
+    def apply_sessions(self, result):
+        # Main loop: apply what the worker thread fetched, or only clean up
+        # when the fetch failed (result is None).
+        self.session_fetch_running = False
+        new_session_ids = set()
+        if result is not None:
+            def status_keys(statuses):
+                return dict([ (session_id, (status['major'], status['minor'])) for session_id, status in statuses.items() ])
+            changed = (
+                set(result['sessions']) != set(self.sessions)
+                or result['config_names'] != self.config_names
+                or result['config_sessions'] != self.config_sessions
+                or result['session_configs'] != self.session_configs
+                or status_keys(result['session_statuses']) != status_keys(self.session_statuses)
+            )
+            new_session_ids = set(result['sessions']) - set(self.sessions)
+            removed_sessions = [ session for session_id, session in self.sessions.items() if session_id not in result['sessions'] ]
+            if removed_sessions:
+                self.submit('Session release', self.release_sessions, removed_sessions)
+            self.sessions = result['sessions']
+            self.configs = result['configs']
+            self.config_names = result['config_names']
+            self.name_configs = dict([(value, key) for key,value in self.config_names.items()])
+            self.config_sessions = result['config_sessions']
+            self.session_configs = result['session_configs']
+            self.session_statuses = result['session_statuses']
+
+            self.debug(f'Configs: {sorted(self.configs.keys())}')
+            self.debug(f'Sessions: {sorted(self.sessions.keys())}')
+            self.debug(f'Config names: {self.config_names}')
+            self.debug(f'Config sessions: {self.config_sessions}')
+            self.debug(f'Session configs: {self.session_configs}')
+            self.debug(f'Session statuses: {self.session_statuses}')
+            if changed:
+                self.invalid_ui = True
+        for session_id in new_session_ids:
+            session_status = self.session_statuses[session_id]
+            self.on_session_event(session_id, session_status['major'], session_status['minor'], session_status['message'])
+        for session_id, dialog in list(self.session_dialogs.items()):
+            if session_id not in self.sessions:
+                dialog.destroy()
+                del self.session_dialogs[session_id]
+        if self.invalid_ui:
+            self.refresh_ui()
 
     def get_config_name(self, config_id):
         return self.config_names.get(config_id, DEFAULT_CONFIG_NAME)
@@ -820,13 +908,10 @@ class Application(Gtk.Application):
         self.invalid_ui = True
 
         if openvpn3.StatusMajor.CONNECTION == major and openvpn3.StatusMinor.CFG_OK == minor:
-            try:
-                if session_id not in self.sessions_connected:
-                    session.Ready()
-                    session.Connect()
-                    self.sessions_connected.add(session_id)
-            except: #TODO: Catch only expected exceptions
-                self.debug(traceback.format_exc())
+            if session_id not in self.sessions_connected:
+                self.sessions_connected.add(session_id)
+                self.submit(f'Connect Session {session_id}', self.connect_session, session,
+                    failed=lambda excp: self.sessions_connected.discard(session_id))
         if openvpn3.StatusMajor.SESSION == major and openvpn3.StatusMinor.SESS_AUTH_URL == minor:
             self.action_auth_url(None, session_id, message)
         if openvpn3.StatusMajor.SESSION == major and openvpn3.StatusMinor.PROC_STOPPED == minor:
@@ -854,28 +939,35 @@ class Application(Gtk.Application):
         if openvpn3.StatusMajor.CONNECTION == major and openvpn3.StatusMinor.CONN_DONE == minor:
             pass
         if openvpn3.StatusMajor.CONNECTION == major and openvpn3.StatusMinor.CFG_REQUIRE_USER == minor:
-            try:
-                required_credentials = list()
-                for input_slot in session.FetchUserInputSlots():
-                    if input_slot.GetTypeGroup()[0] != openvpn3.ClientAttentionType.CREDENTIALS:
-                        continue
-                    description = str(input_slot.GetLabel())
-                    mask = bool(input_slot.GetInputMask())
-                    can_store = self.can_store_input_slot(input_slot)
-                    required_credentials.append((description, mask, can_store))
-                force_ui = False
-                config_id = self.session_configs.get(session_id, None)
-                if config_id is not None:
-                    if config_id in self.failed_authentications:
-                        force_ui = True
-                self.action_get_credentials(None, session_id, required_credentials, force_ui=force_ui)
-            except: #TODO: Catch only expected exceptions
-                self.debug(traceback.format_exc())
-                #TODO: Catch only expected exceptions
-                #TODO: Notify authentication failure
-                #TODO: Record authentication failure
-                self.action_session_disconnect(None, session_id)
+            #TODO: Notify authentication failure
+            #TODO: Record authentication failure
+            self.submit(f'Fetch User Input Session {session_id}', session.FetchUserInputSlots,
+                done=lambda input_slots: self.on_session_user_input(session_id, input_slots),
+                failed=lambda excp: self.action_session_disconnect(None, session_id))
         self.notify_session_change(session_id)
+
+    def connect_session(self, session):
+        # Worker thread.
+        session.Ready()
+        session.Connect()
+
+    def on_session_user_input(self, session_id, input_slots):
+        if session_id not in self.sessions:
+            return
+        required_credentials = list()
+        for input_slot in input_slots:
+            if input_slot.GetTypeGroup()[0] != openvpn3.ClientAttentionType.CREDENTIALS:
+                continue
+            description = str(input_slot.GetLabel())
+            mask = bool(input_slot.GetInputMask())
+            can_store = self.can_store_input_slot(input_slot)
+            required_credentials.append((description, mask, can_store))
+        force_ui = False
+        config_id = self.session_configs.get(session_id, None)
+        if config_id is not None:
+            if config_id in self.failed_authentications:
+                force_ui = True
+        self.action_get_credentials(None, session_id, required_credentials, force_ui=force_ui)
 
     def action_auth_url(self, _object, session_id, url):
         webbrowser.open_new(url)
@@ -964,31 +1056,38 @@ class Application(Gtk.Application):
             self.on_session_credentials(session_id, credentials)
 
     def on_session_credentials(self, session_id, credentials):
-        session = self.sessions[session_id]
-        try:
-            for input_slot in session.FetchUserInputSlots():
-                if input_slot.GetTypeGroup()[0] != openvpn3.ClientAttentionType.CREDENTIALS:
-                    continue
-                input_slot.ProvideInput(credentials.get(input_slot.GetLabel(), ''))
-            session.Ready()
-            session.Connect()
-            self.sessions_connected.add(session_id)
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
+        session = self.sessions.get(session_id, None)
+        if session is None:
+            return
+        def failed(excp):
+            self.sessions_connected.discard(session_id)
             self.action_session_disconnect(None, session_id)
+        self.sessions_connected.add(session_id)
+        self.submit(f'Provide Credentials Session {session_id}', self.provide_credentials, session, credentials, failed=failed)
+
+    def provide_credentials(self, session, credentials):
+        # Worker thread.
+        for input_slot in session.FetchUserInputSlots():
+            if input_slot.GetTypeGroup()[0] != openvpn3.ClientAttentionType.CREDENTIALS:
+                continue
+            input_slot.ProvideInput(credentials.get(input_slot.GetLabel(), ''))
+        session.Ready()
+        session.Connect()
 
     def on_schedule(self):
         # Repeating GLib source.  An exception escaping from here would remove
         # the source and freeze the whole application, so catch everything.
         try:
             self.debug(f'Schedule')
-            if self.last_invalid + 30 < time.monotonic():
+            forced = self.last_invalid + 30 < time.monotonic()
+            if forced:
                 self.debug('Forced refresh of sessions')
                 self.invalid_sessions = True
-                self.verify_registration()
             if self.invalid_sessions:
                 self.last_invalid = time.monotonic()
                 self.refresh_sessions()
+            if forced:
+                self.verify_registration()
             if self.invalid_ui:
                 self.refresh_ui()
             self.multi_notifier.update()
@@ -1006,80 +1105,50 @@ class Application(Gtk.Application):
 
     def action_config_connect(self, _object, config_id):
         self.info(f'Connect Config {config_id}')
-        if config_id not in self.configs:
+        config = self.configs.get(config_id, None)
+        if config is None:
             return
-        try:
-            session = self.session_manager.NewTunnel(self.configs[config_id])
-            self.settings.set_string('most-recent-configuration-id', config_id)
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
-            pass
+        self.submit(f'Connect Config {config_id}', self.start_session, config,
+            done=lambda _result: self.settings.set_string('most-recent-configuration-id', config_id))
+
+    def start_session(self, config):
+        # Worker thread.  The new session is picked up by the refresh that the
+        # session manager event triggers.
+        self.session_manager.NewTunnel(config)
 
     def action_config_remove(self, _object, config_id):
         self.info(f'Remove Config {config_id}')
         if config_id not in self.configs:
             return
-        try:
-            def on_remove():
-                if config_id not in self.configs:
-                    return
-                self.configs[config_id].Remove()
-                self.invalid_sessions = True
-            dialog = construct_configuration_remove_dialog(name=self.get_config_name(config_id), on_remove=on_remove)
-            dialog.set_visible(True)
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
-            pass
+        def on_remove():
+            config = self.configs.get(config_id, None)
+            if config is None:
+                return
+            self.submit(f'Remove Config {config_id}', config.Remove, done=self.invalidate_sessions)
+        dialog = construct_configuration_remove_dialog(name=self.get_config_name(config_id), on_remove=on_remove)
+        dialog.set_visible(True)
+
+    def submit_session_action(self, description, session_id, method_name):
+        self.info(f'{description} {session_id}')
+        session = self.sessions.get(session_id, None)
+        if session is None:
+            return
+        self.submit(f'{description} {session_id}', getattr(session, method_name))
 
     def action_session_connect(self, _object, session_id):
-        self.info(f'Connect Session {session_id}')
-        if session_id not in self.sessions:
-            return
-        try:
-            self.sessions[session_id].Connect()
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
-            pass
+        self.submit_session_action('Connect Session', session_id, 'Connect')
 
     def action_session_pause(self, _object, session_id):
-        self.info(f'Pause Session {session_id}')
-        if session_id not in self.sessions:
-            return
-        try:
-            self.sessions[session_id].Pause()
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
-            pass
+        self.submit_session_action('Pause Session', session_id, 'Pause')
 
     def action_session_resume(self, _object, session_id):
-        self.info(f'Resume Session {session_id}')
-        if session_id not in self.sessions:
-            return
-        try:
-            self.sessions[session_id].Resume()
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
-            pass
+        self.submit_session_action('Resume Session', session_id, 'Resume')
 
     def action_session_restart(self, _object, session_id):
-        self.info(f'Restart Session {session_id}')
-        if session_id not in self.sessions:
-            return
-        try:
-            self.sessions[session_id].Restart()
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
-            pass
+        self.submit_session_action('Restart Session', session_id, 'Restart')
 
     def action_session_disconnect(self, _object, session_id):
-        self.info(f'Disconnect Session {session_id}')
-        if session_id not in self.sessions:
-            return
-        try:
-            self.sessions[session_id].Disconnect()
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
-            pass
+        self.submit_session_action('Disconnect Session', session_id, 'Disconnect')
 
     def on_config_import(self, name, path):
         self.info(f'Import Config {name} {path}')
@@ -1118,48 +1187,9 @@ class Application(Gtk.Application):
                     title="Configuration Import Failed"
                 )
                 return
-            try:
-                import_args = dict()
-                if self.manager_version > 20:
-                    # system_tag arrived in openvpn3-linux v21
-                    import_args['system_tag'] = APPLICATION_SYSTEM_TAG
-                config_obj = self.config_manager.Import(name, config_description, single_use=False, persistent=True, **import_args)
-            except dbus.exceptions.DBusException as excp:
-                msg = excp.get_dbus_message()
-                msg = re.sub(r'^.*GDBus.Error:[^\s]*', '', msg).strip()
-                self.error(
-                    msg=f"Failed to import configuration {name}:\n{msg}",
-                    notify=False,
-                    dialog=True,
-                    title="Configuration Import Failed"
-                )
-                return
-            except Exception as e:
-                self.error(
-                    msg=f"Unexpected error during configuration import:\n{str(e)}",
-                    notify=False,
-                    dialog=True,
-                    title="Configuration Import Failed"
-                )
-                return
-            if self.manager_version >= 22:
-                try:
-                    v = config_obj.Validate()
-                except dbus.exceptions.DBusException as excp:
-                    msg = excp.get_dbus_message()
-                    msg = re.sub(r'^.*GDBus.Error:[^\s]*', '', msg).strip()
-                    self.error(
-                        msg=f"OpenVPN Config {name} imported from {path} failed validation:\n{msg}",
-                        notify=False,
-                        dialog=True,
-                        title="Configuration Import Failed"
-                    )
-                    self.info(f'Removing Config {name}')
-                    config_obj.Remove()
-                    return
-
-            self.invalid_sessions = True
-            self.info(msg=f'Successfully imported config {name} from {path}', notify=True)
+            self.submit(f'Import Config {name}', self.import_config, name, config_description,
+                done=lambda _result: self.on_config_imported(name, path),
+                failed=lambda excp: self.on_config_import_failed(name, path, excp))
         except:
             self.debug(traceback.format_exc())
             self.error(
@@ -1168,6 +1198,39 @@ class Application(Gtk.Application):
                 dialog=True,
                 title="Configuration Import Failed"
             )
+
+    def import_config(self, name, config_description):
+        # Worker thread.
+        import_args = dict()
+        if self.manager_version > 20:
+            # system_tag arrived in openvpn3-linux v21
+            import_args['system_tag'] = APPLICATION_SYSTEM_TAG
+        config = self.config_manager.Import(name, config_description, single_use=False, persistent=True, **import_args)
+        if self.manager_version >= 22:
+            try:
+                config.Validate()
+            except dbus.exceptions.DBusException as excp:
+                self.info(f'Removing Config {name}')
+                config.Remove()
+                raise ConfigValidationError(dbus_error_message(excp)) from excp
+
+    def on_config_imported(self, name, path):
+        self.invalid_sessions = True
+        self.info(msg=f'Successfully imported config {name} from {path}', notify=True)
+
+    def on_config_import_failed(self, name, path, excp):
+        if isinstance(excp, ConfigValidationError):
+            msg = f"OpenVPN Config {name} imported from {path} failed validation:\n{excp}"
+        elif isinstance(excp, dbus.exceptions.DBusException):
+            msg = f"Failed to import configuration {name}:\n{dbus_error_message(excp)}"
+        else:
+            msg = f"Unexpected error during configuration import:\n{excp}"
+        self.error(
+            msg=msg,
+            notify=False,
+            dialog=True,
+            title="Configuration Import Failed"
+        )
 
     def action_config_import(self, _object):
         self.info(f'Import Config')
