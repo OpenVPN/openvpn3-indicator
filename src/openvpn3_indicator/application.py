@@ -56,6 +56,8 @@ from openvpn3_indicator.dialogs.configuration import construct_configuration_sel
 from openvpn3_indicator.dialogs.notification import show_error_dialog, show_warning_notification, show_info_notification
 from openvpn3_indicator.status import get_status_icon, get_status_description
 
+BACKEND_SERVICES = ('net.openvpn.v3.configuration', 'net.openvpn.v3.sessions')
+
 
 #TODO: Which input slots should not be stored ? (OTPs, etc.)
 #TODO: Understand better the possible session state changes
@@ -159,9 +161,16 @@ class Application(Gtk.Application):
         )
 
         self.dbus = dbus.SystemBus()
-        self.config_manager = openvpn3.ConfigurationManager(self.dbus)
-        self.session_manager = openvpn3.SessionManager(self.dbus)
-        self.session_manager.SessionManagerCallback(self.on_session_manager_event)
+        self.backend_reconnect = False
+        self.connect_backend()
+        for backend_name in BACKEND_SERVICES:
+            self.dbus.add_signal_receiver(
+                self.on_backend_owner_changed,
+                signal_name='NameOwnerChanged',
+                dbus_interface='org.freedesktop.DBus',
+                bus_name='org.freedesktop.DBus',
+                arg0=backend_name,
+            )
 
         # Detect if the config manager version is v21 or newer
         # TODO: This can be simplified once the openvpn3 module provides
@@ -249,6 +258,28 @@ class Application(Gtk.Application):
         GLib.timeout_add(1000, self.on_schedule)
         self.hold()
 
+    def connect_backend(self):
+        # D-Bus proxies are bound to the unique name of the backend process
+        # that owned the service name when they were created. If that process
+        # exits (idle exit, crash), every call through the old proxies fails,
+        # and each openvpn3 manager call first spends ~25 seconds in its
+        # Ping() retry loop, blocking the UI. Creating fresh managers binds
+        # them to the current owner (D-Bus activation starts it if needed).
+        self.config_manager = openvpn3.ConfigurationManager(self.dbus)
+        self.session_manager = openvpn3.SessionManager(self.dbus)
+        self.session_manager.SessionManagerCallback(self.on_session_manager_event)
+        self.backend_reconnect = False
+
+    def on_backend_owner_changed(self, name, old_owner, new_owner):
+        name = str(name)
+        old_owner = str(old_owner)
+        new_owner = str(new_owner)
+        self.info(f'Backend service {name} owner changed from {old_owner or "<none>"} to {new_owner or "<none>"}')
+        if old_owner:
+            # The process our proxies are bound to is gone
+            self.backend_reconnect = True
+            self.invalid_sessions = True
+
     def on_status_notifier_watcher_owner_changed(self, name, old_owner, new_owner):
         old_owner = str(old_owner)
         new_owner = str(new_owner)
@@ -308,22 +339,31 @@ class Application(Gtk.Application):
         if self.invalid_sessions:
             new_session_ids = set()
             try:
+                old_sessions = self.sessions
+                old_configs = self.configs
+                if self.backend_reconnect:
+                    self.info('Reconnecting to backend services')
+                    self.connect_backend()
+                    # Cached session and configuration proxies are bound to
+                    # the old backend processes as well, so do not reuse them
+                    old_sessions = dict()
+                    old_configs = dict()
                 new_sessions = dict()
                 for session in self.session_manager.FetchAvailableSessions():
                     session_id = str(session.GetPath())
-                    if session_id not in self.sessions:
+                    if session_id not in old_sessions:
                         new_sessions[session_id] = session
                         session.StatusChangeCallback(lambda major, minor, message: self.on_session_event(session_id, major, minor, message))
                         new_session_ids.add(session_id)
                     else:
-                        new_sessions[session_id] = self.sessions[session_id]
+                        new_sessions[session_id] = old_sessions[session_id]
                 new_configs = dict()
                 for config in self.config_manager.FetchAvailableConfigs():
                     config_id = str(config.GetPath())
-                    if config_id not in self.configs:
+                    if config_id not in old_configs:
                         new_configs[config_id] = config
                     else:
-                        new_configs[config_id] = self.configs[config_id]
+                        new_configs[config_id] = old_configs[config_id]
                 new_config_names = dict()
                 for config_id, config in new_configs.items():
                     config_name = str(config.GetConfigName())
@@ -363,6 +403,8 @@ class Application(Gtk.Application):
             except: #TODO: Catch only expected exceptions
                 self.debug(traceback.format_exc())
                 self.warning(f'Session list refresh failed')
+                # Fallback in case the NameOwnerChanged signal was missed
+                self.backend_reconnect = True
             for session_id in new_session_ids:
                 session_status = self.session_statuses[session_id]
                 self.on_session_event(session_id, session_status['major'], session_status['minor'], session_status['message'])
