@@ -67,6 +67,74 @@ from openvpn3_indicator.status import get_status_icon, get_status_description
 
 DEFAULT_CONFIG_NAME = gettext.gettext('UNKNOWN')
 DEFAULT_SESSION_NAME = gettext.gettext('UNKNOWN')
+BACKEND_ERRORS = (dbus.exceptions.DBusException, RuntimeError)
+UNKNOWN_STATUS = {
+    'major': openvpn3.StatusMajor.UNSET,
+    'minor': openvpn3.StatusMinor.UNSET,
+    'message': '',
+}
+
+
+def read_session_status(session_id, session):
+    """Return None for a vanished session and UNKNOWN_STATUS for a failed read."""
+    try:
+        status = session.GetStatus()
+        return {
+            'major': openvpn3.StatusMajor(status['major']),
+            'minor': openvpn3.StatusMinor(status['minor']),
+            'message': str(status['message']),
+        }
+    except (dbus.exceptions.DBusException, RuntimeError, ValueError) as exc:
+        if isinstance(exc, dbus.exceptions.DBusException) and exc.get_dbus_name() in (
+            'org.freedesktop.DBus.Error.UnknownObject', 'org.freedesktop.DBus.Error.UnknownMethod',
+        ):
+            return None
+        logging.warning(f'Cannot read status of session {session_id}', exc_info=True)
+        return UNKNOWN_STATUS
+
+
+def subscribe_session(bus, session, session_id, callback):
+    """Return a cleanup function, or None if the subscription needs a retry."""
+    def unsubscribe():
+        try:
+            session.StatusChangeCallback(None)
+        except BACKEND_ERRORS:
+            logging.debug(f'Cannot disable status forwarding for {session_id}', exc_info=True)
+
+        # OpenVPN 3 v27.2 omits the path, interface and sender on removal.
+        # dbus-python needs the original filters to remove the receiver.
+        try:
+            bus.remove_signal_receiver(
+                callback, signal_name='StatusChange', dbus_interface='net.openvpn.v3.backends',
+                bus_name='net.openvpn.v3.log', path=session_id,
+            )
+        except BACKEND_ERRORS:
+            logging.debug(f'Cannot remove status callback for {session_id}', exc_info=True)
+
+    try:
+        session.StatusChangeCallback(callback)
+    except BACKEND_ERRORS:
+        # Log forwarding can fail after the signal handler was installed.
+        logging.warning(f'Cannot subscribe to session {session_id}', exc_info=True)
+        unsubscribe()
+        return None
+    return unsubscribe
+
+
+def read_config_sessions(manager, names, sessions, previous):
+    """Keep only live paths, including when a lookup needs cached results."""
+    config_sessions = {}
+    retry = False
+    for config_id, name in names.items():
+        try:
+            paths = manager.LookupConfigName(name)
+        except BACKEND_ERRORS:
+            logging.warning(f'Cannot list sessions for configuration {config_id}', exc_info=True)
+            retry = True
+            paths = previous.get(config_id, [])
+        config_sessions[config_id] = [sid for sid in map(str, paths) if sid in sessions]
+    return config_sessions, retry
+
 
 ###
 #
@@ -121,6 +189,8 @@ class Application(Gtk.Application):
 
     def on_shutdown(self, application):
         self.info('Shutdown')
+        for unsubscribe in getattr(self, 'session_subscriptions', {}).values():
+            unsubscribe()
         if hasattr(self, 'multi_indicator'):
             self.multi_indicator.close()
         if hasattr(self, 'multi_notifier'):
@@ -206,6 +276,7 @@ class Application(Gtk.Application):
 
         self.configs = dict()
         self.sessions = dict()
+        self.session_subscriptions = dict()
         self.sessions_connected = set()
         self.config_names = dict()
         self.name_configs = dict()
@@ -262,26 +333,25 @@ class Application(Gtk.Application):
         if self.invalid_ui:
             new_indicators = dict()
             for session_id in self.sessions:
+                session_name = self.get_session_name(session_id)
                 indicator = self.indicators.get(session_id, None)
                 if indicator is None:
-                    session_name = self.get_session_name(session_id)
                     indicator = self.multi_indicator.new_indicator()
-                    indicator.icon = self.session_icon(session_id)
-                    indicator.description = f'{APPLICATION_TITLE}: {session_name}'
-                    indicator.title = f'{APPLICATION_TITLE}: {session_name}'
-                    indicator.order_key = f'1-{session_name}-{session_id}'
                     indicator.active = True
+                indicator.icon = self.session_icon(session_id)
+                indicator.description = f'{APPLICATION_TITLE}: {session_name}'
+                indicator.title = f'{APPLICATION_TITLE}: {session_name}'
+                indicator.order_key = f'1-{session_name}-{session_id}'
                 new_indicators[session_id] = indicator
             new_notifiers = dict()
             for session_id in self.sessions:
                 notifier = self.notifiers.get(session_id, None)
                 if notifier is None:
-                    session_name = self.get_session_name(session_id)
                     notifier = self.multi_notifier.new_notifier(f'session-{session_id}-status', mute_repetitions=True)
                     notifier.icon = self.session_icon(session_id)
-                    notifier.title = f'{APPLICATION_TITLE}: {session_name}'
                     notifier.body = self.session_description(session_id)
                     notifier.active = False
+                notifier.title = new_indicators[session_id].title
                 new_notifiers[session_id] = notifier
             for session_id, indicator in self.indicators.items():
                 if session_id not in new_indicators:
@@ -305,74 +375,93 @@ class Application(Gtk.Application):
             self.invalid_ui = False
 
     def refresh_sessions(self):
-        if self.invalid_sessions:
-            new_session_ids = set()
-            try:
-                new_sessions = dict()
-                for session in self.session_manager.FetchAvailableSessions():
-                    session_id = str(session.GetPath())
-                    if session_id not in self.sessions:
-                        new_sessions[session_id] = session
-                        session.StatusChangeCallback(
-                            lambda major, minor, message, session_id=session_id: self.on_session_event(session_id, major, minor, message)
-                        )
-                        new_session_ids.add(session_id)
-                    else:
-                        new_sessions[session_id] = self.sessions[session_id]
-                new_configs = dict()
-                for config in self.config_manager.FetchAvailableConfigs():
-                    config_id = str(config.GetPath())
-                    if config_id not in self.configs:
-                        new_configs[config_id] = config
-                    else:
-                        new_configs[config_id] = self.configs[config_id]
-                new_config_names = dict()
-                for config_id, config in new_configs.items():
-                    config_name = str(config.GetConfigName())
-                    new_config_names[config_id] = config_name
-                new_config_sessions = dict()
-                new_session_configs = dict()
-                for config_id, config_name in new_config_names.items():
-                    new_config_sessions[config_id] = list()
-                    for session_id in self.session_manager.LookupConfigName(config_name):
-                        session_id = str(session_id)
-                        new_config_sessions[config_id].append(session_id)
-                        new_session_configs[session_id] = config_id
-                new_session_statuses = dict()
-                for session_id, session in new_sessions.items():
-                    status = session.GetStatus()
-                    new_session_statuses[session_id] = {
-                        'major' : openvpn3.StatusMajor(status['major']),
-                        'minor' : openvpn3.StatusMinor(status['minor']),
-                        'message' : str(status['message']),
-                    }
-                self.sessions = new_sessions
-                self.configs = new_configs
-                self.config_names = new_config_names
-                self.name_configs = dict([(value, key) for key,value in new_config_names.items()])
-                self.config_sessions = new_config_sessions
-                self.session_configs = new_session_configs
-                self.session_statuses = new_session_statuses
+        if not self.invalid_sessions:
+            return
 
-                self.debug(f'Configs: {sorted(self.configs.keys())}')
-                self.debug(f'Sessions: {sorted(self.sessions.keys())}')
-                self.debug(f'Config names: {self.config_names}')
-                self.debug(f'Config sessions: {self.config_sessions}')
-                self.debug(f'Session configs: {self.session_configs}')
-                self.debug(f'Session statuses: {self.session_statuses}')
-                self.invalid_sessions = False
-                self.invalid_ui = True
-            except: #TODO: Catch only expected exceptions
-                self.debug(traceback.format_exc())
-                self.warning(f'Session list refresh failed')
-            for session_id in new_session_ids:
-                session_status = self.session_statuses[session_id]
-                self.on_session_event(session_id, session_status['major'], session_status['minor'], session_status['message'])
-            for session_id, dialog in list(self.session_dialogs.items()):
-                if session_id not in self.sessions:
-                    dialog.destroy()
-                    if session_id not in self.sessions:
-                        del self.session_dialogs[session_id]
+        try:
+            available = {str(s.GetPath()): s for s in self.session_manager.FetchAvailableSessions()}
+        except BACKEND_ERRORS:
+            # Only a successful listing can tell us that a session has gone away.
+            self.warning('Session list refresh failed', exc_info=True)
+            return
+
+        self.invalid_sessions = False
+        sessions = {}
+        statuses = {}
+        subscriptions = {}
+        events = []
+        for session_id, session in available.items():
+            previous = UNKNOWN_STATUS
+            unsubscribe = None
+            if session_id in self.sessions:
+                session = self.sessions[session_id]
+                previous = self.session_statuses[session_id]
+                unsubscribe = self.session_subscriptions.get(session_id)
+            subscribed = unsubscribe is not None
+            if not subscribed:
+                unsubscribe = subscribe_session(
+                    self.dbus, session, session_id,
+                    lambda major, minor, message, session_id=session_id: self.on_session_event(session_id, major, minor, message),
+                )
+                if unsubscribe is None:
+                    self.invalid_sessions = True
+
+            status = read_session_status(session_id, session)
+            if status is None:
+                # The session disappeared between listing and reading its status.
+                self.invalid_sessions = True
+                if unsubscribe is not None:
+                    unsubscribe()
+                continue
+
+            if status['minor'] == openvpn3.StatusMinor.UNSET:
+                self.invalid_sessions = True
+                status = previous
+            elif status != previous and (previous['minor'] == openvpn3.StatusMinor.UNSET or not subscribed):
+                # Supply the first real status, or a change missed while unsubscribed.
+                # A signal received before the retry already updated the cache.
+                events.append(session_id)
+            sessions[session_id] = session
+            statuses[session_id] = status
+            if unsubscribe is not None:
+                subscriptions[session_id] = unsubscribe
+
+        for session_id in self.sessions.keys() - available.keys():
+            unsubscribe = self.session_subscriptions.get(session_id)
+            if unsubscribe is not None:
+                unsubscribe()
+        self.sessions = sessions
+        self.session_statuses = statuses
+        self.session_subscriptions = subscriptions
+        self.sessions_connected.intersection_update(sessions)
+
+        try:
+            configs = {str(c.GetPath()): c for c in self.config_manager.FetchAvailableConfigs()}
+            names = {config_id: str(config.GetConfigName()) for config_id, config in configs.items()}
+        except BACKEND_ERRORS:
+            self.warning('Configuration list refresh failed', exc_info=True)
+            self.invalid_sessions = True
+        else:
+            self.configs = configs
+            self.config_names = names
+            self.name_configs = {name: config_id for config_id, name in names.items()}
+
+        self.config_sessions, retry = read_config_sessions(
+            self.session_manager, self.config_names, sessions, self.config_sessions,
+        )
+        self.session_configs = {
+            session_id: config_id
+            for config_id, session_ids in self.config_sessions.items()
+            for session_id in session_ids
+        }
+        if retry:
+            self.invalid_sessions = True
+        self.invalid_ui = True
+
+        for session_id in events:
+            self.on_session_event(session_id, **statuses[session_id])
+        for session_id in self.session_dialogs.keys() - sessions.keys():
+            self.session_dialogs.pop(session_id).destroy()
 
     def get_config_name(self, config_id):
         return self.config_names.get(config_id, DEFAULT_CONFIG_NAME)
@@ -694,14 +783,15 @@ class Application(Gtk.Application):
                     del self.session_dialogs[session_id]
 
             def on_connect(user_inputs, store):
-                credentials = dict([ (ui.name, ui.value) for ui in user_inputs ])
-                if store:
-                    store_credentials = dict([ (ui.name, ui.value) for ui in user_inputs if ui.can_store and ui.value ])
-                    self.store_set_credentials(config_id, store_credentials)
-                else:
-                    self.store_clear_credentials(config_id, credentials.keys())
-                if session_id in self.session_dialogs:
-                    del self.session_dialogs[session_id]
+                credentials = {ui.name: ui.value for ui in user_inputs}
+                config_id = self.session_configs.get(session_id)
+                if config_id is not None:
+                    if store:
+                        store_credentials = {ui.name: ui.value for ui in user_inputs if ui.can_store and ui.value}
+                        self.store_set_credentials(config_id, store_credentials)
+                    else:
+                        self.store_clear_credentials(config_id, credentials.keys())
+                self.session_dialogs.pop(session_id, None)
                 self.on_session_credentials(session_id, credentials)
 
             session_name = self.get_session_name(session_id)
@@ -748,9 +838,9 @@ class Application(Gtk.Application):
         if self.invalid_ui:
             self.refresh_ui()
         self.multi_notifier.update()
-        if self.startup_config_id or self.startup_config_name:
+        if not self.invalid_sessions and (self.startup_config_id or self.startup_config_name):
             config_id = self.startup_config_id or self.name_configs.get(self.startup_config_name, None)
-            if config_id and len(self.config_sessions[config_id]) == 0:
+            if config_id in self.configs and not self.config_sessions[config_id]:
                 self.debug(f'Starting config {config_id} as requested in startup settings.')
                 self.action_config_connect(None, config_id)
             self.startup_config_id = None
