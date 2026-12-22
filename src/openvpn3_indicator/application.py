@@ -146,21 +146,6 @@ def subscribe_session(bus, session, session_id, callback):
     return unsubscribe
 
 
-def read_config_sessions(manager, names, sessions, previous):
-    """Keep only live paths, including when a lookup needs cached results."""
-    config_sessions = {}
-    retry = False
-    for config_id, name in names.items():
-        try:
-            paths = manager.LookupConfigName(name)
-        except BACKEND_ERRORS:
-            logging.warning(f'Cannot list sessions for configuration {config_id}', exc_info=True)
-            retry = True
-            paths = previous.get(config_id, [])
-        config_sessions[config_id] = [sid for sid in map(str, paths) if sid in sessions]
-    return config_sessions, retry
-
-
 ###
 #
 # Application
@@ -480,10 +465,6 @@ class Application(Gtk.Application):
             unsubscribe = self.session_subscriptions.get(session_id)
             if unsubscribe is not None:
                 unsubscribe()
-        self.sessions = sessions
-        self.session_statuses = statuses
-        self.session_subscriptions = subscriptions
-        self.sessions_connected.intersection_update(sessions)
 
         try:
             configs = {str(c.GetPath()): c for c in self.config_manager.FetchAvailableConfigs()}
@@ -496,16 +477,28 @@ class Application(Gtk.Application):
             self.config_names = names
             self.name_configs = {name: config_id for config_id, name in names.items()}
 
-        self.config_sessions, retry = read_config_sessions(
-            self.session_manager, self.config_names, sessions, self.config_sessions,
-        )
-        self.session_configs = {
-            session_id: config_id
-            for config_id, session_ids in self.config_sessions.items()
-            for session_id in session_ids
-        }
-        if retry:
-            self.invalid_sessions = True
+        config_sessions = {config_id: [] for config_id in self.configs}
+        session_configs = {}
+        for session_id, session in sessions.items():
+            # The configuration path is fixed for the lifetime of a session.
+            config_id = self.session_configs.get(session_id)
+            if config_id is None or session is not self.sessions.get(session_id):
+                try:
+                    config_id = str(session.GetProperty('config_path'))
+                except BACKEND_ERRORS:
+                    self.warning(f'Cannot read configuration path for session {session_id}', exc_info=True)
+                    self.invalid_sessions = True
+                    continue
+            if config_id in config_sessions:
+                session_configs[session_id] = config_id
+                config_sessions[config_id].append(session_id)
+
+        self.sessions = sessions
+        self.session_statuses = statuses
+        self.session_subscriptions = subscriptions
+        self.sessions_connected.intersection_update(sessions)
+        self.config_sessions = config_sessions
+        self.session_configs = session_configs
         self.invalid_ui = True
 
         for session_id in events:
