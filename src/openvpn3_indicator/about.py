@@ -29,7 +29,7 @@ APPLICATION_AUTHORS = [
         'Grzegorz Gutowski <grzegorz.gutowski@uj.edu.pl>',
     ]
 APPLICATION_URL = 'https://github.com/OpenVPN/openvpn3-indicator'
-APPLICATION_VERSION = '1.0.1'
+APPLICATION_VERSION = '1.1.0'
 MANAGER_VERSION_MINIMUM = 20
 MANAGER_VERSION_RECOMMENDED = 21
 APPLICATION_DESCRIPTION_SHORT = 'Simple indicator application for OpenVPN3'
