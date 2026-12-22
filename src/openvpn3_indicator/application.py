@@ -108,6 +108,16 @@ def read_session_status(session_id, session):
         return UNKNOWN_STATUS
 
 
+def credential_request(session):
+    """Identify pending credentials by their backend queue IDs."""
+    return [
+        (kind, group, slot_id)
+        for kind, group in session.UserInputQueueGetTypeGroup()
+        if kind == openvpn3.ClientAttentionType.CREDENTIALS
+        for slot_id in session.UserInputQueueCheck(kind, group)
+    ]
+
+
 def subscribe_session(bus, session, session_id, callback):
     """Return a cleanup function, or None if the subscription needs a retry."""
     def unsubscribe():
@@ -216,6 +226,8 @@ class Application(Gtk.Application):
         if self.session_manager_match is not None:
             self.session_manager_match.remove()
             self.session_manager_match = None
+        for session_id in list(getattr(self, 'session_dialogs', {})):
+            self.session_dialogs.pop(session_id).destroy()
         for unsubscribe in getattr(self, 'session_subscriptions', {}).values():
             unsubscribe()
         if hasattr(self, 'multi_indicator'):
@@ -747,27 +759,7 @@ class Application(Gtk.Application):
         if openvpn3.StatusMajor.CONNECTION == major and openvpn3.StatusMinor.CONN_DONE == minor:
             pass
         if openvpn3.StatusMajor.CONNECTION == major and openvpn3.StatusMinor.CFG_REQUIRE_USER == minor:
-            try:
-                required_credentials = list()
-                for input_slot in session.FetchUserInputSlots():
-                    if input_slot.GetTypeGroup()[0] != openvpn3.ClientAttentionType.CREDENTIALS:
-                        continue
-                    description = str(input_slot.GetLabel())
-                    mask = bool(input_slot.GetInputMask())
-                    can_store = self.can_store_input_slot(input_slot)
-                    required_credentials.append((description, mask, can_store))
-                force_ui = False
-                config_id = self.session_configs.get(session_id, None)
-                if config_id is not None:
-                    if config_id in self.failed_authentications:
-                        force_ui = True
-                self.action_get_credentials(None, session_id, required_credentials, force_ui=force_ui)
-            except: #TODO: Catch only expected exceptions
-                self.debug(traceback.format_exc())
-                #TODO: Catch only expected exceptions
-                #TODO: Notify authentication failure
-                #TODO: Record authentication failure
-                self.action_session_disconnect(None, session_id)
+            self.action_get_credentials(None, session_id)
         self.notify_session_change(session_id)
 
     def action_auth_url(self, _object, session_id, url):
@@ -791,85 +783,103 @@ class Application(Gtk.Application):
             credentials[key] = store[key]
         return credentials
 
-    def action_get_credentials(self, _object, session_id, required_credentials, force_ui=False):
-        credentials = dict()
-        required_keys = set([ description for description, mask, can_store in required_credentials ])
-        config_id = self.session_configs.get(session_id, None)
-        if config_id is not None:
-            for key, value in self.store_get_credentials(config_id).items():
-                if key in required_keys:
-                    credentials[key] = value
+    def action_get_credentials(self, _object, session_id, force_ui=False):
+        session = self.sessions.get(session_id)
+        if session is None:
+            return
 
-        require_ui = False
-        for key in required_keys:
-            if key not in credentials:
-                require_ui = True
-                break
-
-        if require_ui or force_ui:
-            user_inputs = [ CredentialsUserInput(
-                    name=description,
-                    mask=mask,
-                    value=credentials.get(description, None) if can_store else None,
-                    can_store=can_store)
-                for description, mask, can_store in required_credentials ]
-
-
-            def on_cancel():
-                status = self.session_statuses.get(session_id, None)
-                if status is None:
-                    return
-                major = status['major']
-                minor = status['minor']
-                if openvpn3.StatusMajor.CONNECTION == major and openvpn3.StatusMinor.CFG_REQUIRE_USER == minor:
-                    self.action_session_disconnect(None, session_id)
-                if session_id in self.session_dialogs:
-                    del self.session_dialogs[session_id]
-
-            def on_connect(user_inputs, store):
-                credentials = {ui.name: ui.value for ui in user_inputs}
-                config_id = self.session_configs.get(session_id)
-                if config_id is not None:
-                    if store:
-                        store_credentials = {ui.name: ui.value for ui in user_inputs if ui.can_store and ui.value}
-                        self.store_set_credentials(config_id, store_credentials)
-                    else:
-                        self.store_clear_credentials(config_id, credentials.keys())
-                self.session_dialogs.pop(session_id, None)
-                self.on_session_credentials(session_id, credentials)
-
-            session_name = self.get_session_name(session_id)
-            def remain_active():
-                self.debug('Remain active')
-                if session_id in self.session_statuses:
-                    major = self.session_statuses[session_id]['major']
-                    minor = self.session_statuses[session_id]['minor']
-                    if openvpn3.StatusMajor.CONNECTION == major and openvpn3.StatusMinor.CFG_REQUIRE_USER == minor:
-                        return True
-                if session_id in self.session_dialogs:
-                    del self.session_dialogs[session_id]
-                return False
-            dialog = construct_credentials_dialog(session_name, user_inputs, on_connect=on_connect, on_cancel=on_cancel, remain_active=remain_active)
-            dialog.set_visible(True)
-            if session_id in self.session_dialogs:
-                self.session_dialogs[session_id].destroy()
-            self.session_dialogs[session_id] = dialog
-        else:
-            self.on_session_credentials(session_id, credentials)
-
-    def on_session_credentials(self, session_id, credentials):
-        session = self.sessions[session_id]
         try:
-            for input_slot in session.FetchUserInputSlots():
-                if input_slot.GetTypeGroup()[0] != openvpn3.ClientAttentionType.CREDENTIALS:
-                    continue
-                input_slot.ProvideInput(credentials.get(input_slot.GetLabel(), ''))
+            request = credential_request(session)
+            if not request:
+                return
+            slots = [session.UserInputQueueFetch(*key) for key in request]
+        except BACKEND_ERRORS:
+            # Another client may already have supplied the credentials.
+            self.invalid_sessions = True
+            return
+
+        config_id = self.session_configs.get(session_id)
+        saved = self.store_get_credentials(config_id) if config_id is not None else {}
+        inputs = []
+        for slot in slots:
+            name = str(slot.GetLabel())
+            can_store = self.can_store_input_slot(slot)
+            value = saved.get(name) if can_store else None
+            inputs.append(CredentialsUserInput(name, bool(slot.GetInputMask()), value, can_store))
+
+        def pending(*, keep_on_error=False):
+            current_session = self.sessions.get(session_id)
+            if current_session is None:
+                return False
+            try:
+                status = current_session.GetStatus()
+                if (status['major'] != openvpn3.StatusMajor.CONNECTION or
+                        status['minor'] != openvpn3.StatusMinor.CFG_REQUIRE_USER):
+                    return False
+                current = credential_request(current_session)
+            except (dbus.exceptions.DBusException, RuntimeError, ValueError):
+                self.invalid_sessions = True
+                return keep_on_error
+            if current_session is session and current == request:
+                return True
+            if current:
+                # The CLI may have supplied just the username. Ask for the rest.
+                self.action_get_credentials(None, session_id, force_ui=True)
+            return False
+
+        previous = self.session_dialogs.pop(session_id, None)
+        if previous is not None:
+            previous.destroy()
+        if (not force_ui and config_id not in self.failed_authentications
+                and all(ui.value is not None for ui in inputs)):
+            if pending():
+                self.on_session_credentials(session_id, slots, inputs)
+            return
+
+        def current_dialog(*, close=False):
+            if self.session_dialogs.get(session_id) is not dialog:
+                return False
+            active = pending(keep_on_error=not close)
+            if (close or not active) and self.session_dialogs.get(session_id) is dialog:
+                del self.session_dialogs[session_id]
+            return active
+
+        def on_cancel():
+            if current_dialog(close=True):
+                self.action_session_disconnect(None, session_id)
+
+        def on_connect(user_inputs, store):
+            if current_dialog(close=True):
+                self.on_session_credentials(session_id, slots, user_inputs, store)
+
+        dialog = construct_credentials_dialog(
+            self.get_session_name(session_id), inputs, on_connect=on_connect,
+            on_cancel=on_cancel, remain_active=current_dialog,
+        )
+        self.session_dialogs[session_id] = dialog
+
+    def on_session_credentials(self, session_id, slots, user_inputs, store=None):
+        session = self.sessions.get(session_id)
+        if session is None:
+            return
+        try:
+            for slot, ui in zip(slots, user_inputs):
+                slot.ProvideInput(ui.value)
             session.Ready()
             session.Connect()
             self.sessions_connected.add(session_id)
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
-            self.action_session_disconnect(None, session_id)
+        except BACKEND_ERRORS:
+            # Losing a race with the CLI must not tear down its connection.
+            self.invalid_sessions = True
+            return
+
+        config_id = self.session_configs.get(session_id)
+        if config_id is not None and store is not None:
+            if store:
+                credentials = {ui.name: ui.value for ui in user_inputs if ui.can_store and ui.value}
+                self.store_set_credentials(config_id, credentials)
+            else:
+                self.store_clear_credentials(config_id, {ui.name for ui in user_inputs})
 
     def on_schedule(self):
         try:
