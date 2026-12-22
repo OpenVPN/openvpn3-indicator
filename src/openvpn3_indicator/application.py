@@ -726,7 +726,8 @@ class Application(Gtk.Application):
         major = openvpn3.StatusMajor(major)
         minor = openvpn3.StatusMinor(minor)
         message = str(message)
-        self.info(f'Session Event {major} {minor} {message}')
+        log_message = '<redacted>' if minor == openvpn3.StatusMinor.SESS_AUTH_URL else message
+        self.info(f'Session Event {major} {minor} {log_message}')
         self.session_statuses[session_id] = {
             'major' : major,
             'minor' : minor,
