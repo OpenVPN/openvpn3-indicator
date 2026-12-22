@@ -74,7 +74,12 @@ sudo apt install python3-gi gir1.2-ayatanaappindicator3-0.1 python3-secretstorag
 ```
 On Fedora:
 ```sh
-sudo dnf install python3-secretstorage python3-setproctitle gnome-shell-extension-appindicator
+sudo dnf install python3-dbus python3-gobject-base gobject-introspection gtk3 libappindicator-gtk3 python3-secretstorage python3-setproctitle
+```
+
+GNOME also needs the AppIndicator extension.
+```sh
+sudo dnf install gnome-shell-extension-appindicator
 ```
 
 ### Installation

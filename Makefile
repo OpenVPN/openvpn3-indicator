@@ -14,8 +14,8 @@ DATADIR := $(DATADIR:/=)
 AUTOSTART := $(AUTOSTART:/=)
 PREPAREDIR := $(PREPAREDIR:/=)
 
-SOURCES := $(shell find src -iname tests -prune -o -iname __pycache__ -prune -o -iname about.py -o -type f -print)
-ABOUT := $(shell find src -type f -iname about.py)
+ABOUT := src/openvpn3_indicator/about.py
+SOURCES := $(shell find src -iname tests -prune -o -iname __pycache__ -prune -o -type f ! -path $(ABOUT) -print)
 SHARES := $(shell find share -type f -not -iname "*.[1-8]" -not -iname "*.desktop" -not -iname "*.bak" -not -iname "*.swp")
 SHARES := $(patsubst share/%,%,$(SHARES))
 MANS := $(shell find share -type f -iname "*.[1-8]")
@@ -69,10 +69,15 @@ $(PREPARE_SOURCES): $(PREPAREDIR)/% : src/%
 	@install --directory $(dir $@)
 	@install --mode 0644 $< $@
 
-$(PREPARE_ABOUT): $(PREPAREDIR)/% : src/%
+# VERSION can change without a source edit. Keep the prepared file's timestamp
+# when its contents match so that an unchanged build can reuse the executable.
+.PHONY: FORCE
+$(PREPARE_ABOUT): $(ABOUT) FORCE
+	@test -n "$(VERSION)" || { echo "Cannot determine VERSION, see the message from scripts/semver" >&2; exit 1; }
 	@install --directory $(dir $@)
-	@install --mode 0644 $< $@
-	sed -E -e "s|^( *APPLICATION_VERSION *= *)'[^']*' *$$|\1'$(VERSION)'|" -i $@
+	@set -e; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	    sed -E -e "s|^( *APPLICATION_VERSION *= *)'[^']*' *$$|\1'$(VERSION)'|" $< > "$$tmp"; \
+	    install --compare --mode 0644 "$$tmp" $@
 
 .PHONY: package
 package: $(DESTDIR)$(BINDIR)/$(PROGRAM) $(INSTALL_SHARES) $(INSTALL_MANS) $(INSTALL_AUTOSTART)
@@ -95,7 +100,7 @@ $(INSTALL_SHARES): $(DESTDIR)$(DATADIR)/% : share/%
 
 $(INSTALL_MANS): $(DESTDIR)$(DATADIR)/%.gz : share/%
 	@install --directory $(dir $@)
-	gzip --stdout $< > $@
+	gzip --best --no-name --stdout $< > $@
 	@chmod 0644 $@
 
 $(INSTALL_APPLICATION): share/$(APPLICATION)
@@ -103,9 +108,11 @@ $(INSTALL_APPLICATION): share/$(APPLICATION)
 	sed -E -e "s|/usr/bin/|$(BINDIR)/|g" $< > $@
 	@chmod 0644 $@
 
+# A session starts the program without files, so the entry needs no field code.
 $(INSTALL_AUTOSTART) : $(INSTALL_APPLICATION)
 	@install --directory $(dir $@)
-	@install --mode 0644 $< $@
+	sed -E -e "/^Exec=/s| +%F$$||" $< > $@
+	@chmod 0644 $@
 
 .PHONY: uninstall
 uninstall:

@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 os.environ['TZ'] = 'UTC'
-os.environ['LC_ALL'] = 'en_US.UTF-8'
+os.environ['LC_ALL'] = 'C'
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -20,48 +20,55 @@ parser.add_argument('--bump-patch', action='store_true')
 parser.add_argument('--bump-minor', action='store_true')
 parser.add_argument('--bump-major', action='store_true')
 args = parser.parse_args()
+bump = args.bump_patch or args.bump_minor or args.bump_major
 scriptdir = pathlib.Path(args.scriptdir)
 gitdir = scriptdir.parent
 
 semver = None
-
-if semver is None and (gitdir/'.git').is_dir():
-    try:
-        subprocess.run(['git', 'config', '--global', '--add', 'safe.directory', str(gitdir)])
-
-        describe_run = subprocess.run(['git', '-C', str(gitdir), 'describe', '--tags'], capture_output=True)
-        describe = str(describe_run.stdout, 'utf-8').strip()
-        tag = describe.split('-')[0]
-        ver = '.'.join((tag.lstrip('v').split('.')+['0']*3)[:3])
-
-        revparse_run = subprocess.run(['git', 'rev-parse', '--short', tag], capture_output=True)
-        revparse = str(revparse_run.stdout, 'utf-8').strip()
-
-        timestamp_hash_run = subprocess.run(['git', '-C', str(gitdir), 'log', '-n', '1', '--format=format:%cd_%h', '--date=format-local:%Y%m%d%H%M%S'], capture_output=True)
-        timestamp_hash = str(timestamp_hash_run.stdout, 'utf-8').strip()
-        timestamp, hash = timestamp_hash.split('_')
-
-        devel = args.devel or (revparse != hash)
-
-        if devel:
-            semver = f'{ver}-{timestamp}.devel'
-        else:
-            semver = f'{ver}'
-    except:
-        logging.error('Failed to initialize semantic version from git')
+# Appended to the about.py version when a checkout exists but its version
+# cannot be read, so that the result is not mistaken for a release.
+unverified = ''
 
 about_path = 'src/openvpn3_indicator/about.py'
-if semver is None and (gitdir/about_path).is_file():
+if (gitdir / '.git').exists():
+    def git(*command):
+        return subprocess.check_output(['git', '-C', str(gitdir), *command],
+                                       encoding='utf-8').strip()
+
     try:
-        exec((gitdir/about_path).read())
-        semver = APPLICATION_VERSION
-        sys.exit(0)
-    except:
-        logging.error('Failed to initialize semantic version from about.py')
+        if bump and pathlib.Path(git('rev-parse', '--show-toplevel')).resolve() != gitdir.resolve():
+            sys.exit('Version bumps require the project to be the root of a Git checkout')
+        # --long gives distance zero for both annotated and lightweight tags.
+        # Tags that are not plain vX.Y.Z, such as release candidates, are skipped.
+        description = git('describe', '--tags', '--long',
+                          '--match', 'v[0-9]*.[0-9]*.[0-9]*', '--exclude', 'v*[!0-9.]*')
+        tag, distance, _ = description.rsplit('-', 2)
+        if not re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+', tag):
+            raise ValueError(f'Unexpected version tag {tag}')
+        semver = tag[1:]
+        if args.devel or distance != '0':
+            timestamp = git('log', '-1', '--format=%cd', '--date=format-local:%Y%m%d%H%M%S')
+            semver = f'{semver}-{timestamp}.devel'
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        if args.devel:
+            sys.exit(f'Cannot determine development version: {error}')
+        logging.warning('Cannot read version from Git: %s', error)
+        semver = None
+        unverified = '-unknown.devel'
 
-semver = semver or '0.0.0-19700101000000.undefined'
+if semver is None:
+    if bump:
+        sys.exit('Version bumps require a Git checkout with a valid version tag')
+    if args.devel:
+        sys.exit('Development builds require a Git checkout with version tags')
+    # Downstream source archives omit .git. Read the literal without importing GTK.
+    about = (gitdir / about_path).read_text(encoding='utf-8')
+    match = re.search(r"^APPLICATION_VERSION *= *'([0-9]+[.][0-9]+[.][0-9]+)' *$", about, re.M)
+    if not match:
+        sys.exit('Missing or invalid APPLICATION_VERSION in ' + about_path)
+    semver = match.group(1) + unverified
 
-if args.bump_patch or args.bump_minor or args.bump_major:
+if bump:
     ver = [int(part) for part in semver.split('-')[0].split('.')]
     if args.bump_patch:
         ver[2] += 1
@@ -77,8 +84,8 @@ if args.bump_patch or args.bump_minor or args.bump_major:
     about = (gitdir/about_path).read_text()
     new_about = re.sub(r'^( *APPLICATION_VERSION *= *)\'[^\']*\' *$', r'\1'+ "'" + semver + "'", about, flags=re.M)
     (gitdir/about_path).write_text(new_about)
-    subprocess.run(['git', '-C', gitdir, 'commit', '-m', f'Version: {semver}', '--', about_path])
-    subprocess.run(['git', '-C', gitdir, 'tag', '-a', f'v{semver}', '-m', f'Version: {semver}'])
+    subprocess.run(['git', '-C', gitdir, 'commit', '-m', f'Version: {semver}', '--', about_path], check=True)
+    subprocess.run(['git', '-C', gitdir, 'tag', '-a', f'v{semver}', '-m', f'Version: {semver}'], check=True)
 
 else:
     print(semver)

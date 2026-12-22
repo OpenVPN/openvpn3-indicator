@@ -8,5 +8,6 @@ __pycache__
 /build/
 /dist/
 /openvpn3-indicator
+/.openvpn3-indicator.*/
 /tests/.vagrant
 /tests/configurations/client_connexa.ovpn

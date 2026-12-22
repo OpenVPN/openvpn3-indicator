@@ -25,6 +25,7 @@ import os
 import pathlib
 import re
 import subprocess
+import textwrap
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--scriptdir', default=os.getcwd())
@@ -37,20 +38,22 @@ gitdir=scriptdir.parent
 
 
 os.environ['TZ'] = 'UTC'
-os.environ['LC_ALL'] = 'en_US.UTF-8'
+os.environ['LC_ALL'] = 'C'
 
-subprocess.run(['git', 'config', '--global', '--add', 'safe.directory', str(gitdir)])
-
-version_run = subprocess.run(['scripts/semver'], cwd=gitdir, capture_output=True)
-VERSION = str(version_run.stdout, 'utf-8').strip()
+# COPR may run as a different user from the one that checked out the sources.
+# Limit the exception to this build, without changing the user's Git config.
+os.environ['GIT_CONFIG_COUNT'] = '1'
+os.environ['GIT_CONFIG_KEY_0'] = 'safe.directory'
+os.environ['GIT_CONFIG_VALUE_0'] = str(gitdir)
+VERSION = subprocess.check_output(['scripts/semver', '--devel'], cwd=gitdir, text=True).strip()
 VERSION_SIMPLE = re.sub(r'[-]', r'.', VERSION)
 
 icon_path = gitdir / 'share' / 'icons'
-ICON_THEMES = [ str(p.relative_to(icon_path)) for p in icon_path.glob('*') if p.is_dir() ]
 ICONS = [ str(p.relative_to(icon_path.parent)) for p in icon_path.glob('**/*.svg') if p.is_file() ]
 
-mime_path = gitdir / 'share' / 'mime'
-MIMES = [ str(p.relative_to(mime_path.parent)) for p in mime_path.glob('**/*.xml') if p.is_file() ]
+# Older RPMs run xdg-mime uninstall in %preun, even on upgrade. Install
+# under a new basename so that script cannot delete the replacement file.
+MIME_DIR = '%{_datadir}/mime/packages'
 
 schema_path = gitdir / 'share' / 'glib-2.0' / 'schemas'
 SCHEMAS = [ str(p.relative_to(schema_path.parent.parent)) for p in schema_path.glob('**/*.gschema.xml') if p.is_file() ]
@@ -69,7 +72,10 @@ This project adds a simple GTK indicator application that can be used to control
 It is based on D-Bus interface provided by OpenVPN3 Linux client and does not require elevated privileges to use.
 It should be considered as a temporary work-around until Network Manager implements support for OpenVPN 3, or OpenVPN provides a graphical interface for Linux users.
 '''
-LICENSE   = 'AGPL-3.0'
+# rpmlint accepts lines of up to 79 characters.
+DESCRIPTION = textwrap.fill(DESCRIPTION.strip(), width=79)
+# The source files say "either version 3 of the License, or any later version".
+LICENSE   = 'AGPL-3.0-or-later'
 URL       = 'https://github.com/OpenVPN/openvpn3-indicator'
 BUILDARCH = 'noarch'
 BUILDREQUIRES = ' '.join(sorted([
@@ -79,20 +85,30 @@ BUILDREQUIRES = ' '.join(sorted([
         'sed',
         'zip',
     ]))
+# desktop-file-utils and shared-mime-info own the file triggers that refresh
+# the desktop and MIME databases. dconf stores the settings.
 REQUIRES  = ' '.join(sorted([
+        '(libayatana-appindicator-gtk3 or libappindicator-gtk3)',
+        'dconf',
+        'desktop-file-utils',
+        'gobject-introspection',
+        'gtk3',
         'openvpn3-client',
         'python3-dbus',
+        'python3-gobject-base',
         'python3-secretstorage',
         'python3-setproctitle',
+        'shared-mime-info',
     ]))
-RECOMMENDS = ' '.join(sorted([
-        '('+' or '.join([
-            'gnome-shell-extension-appindicator',
-            'ayatana-indicator-application',
-            'xapp-sn-watcher',
-            'xfce4-statusnotifier-plugin',
-        ])+')',
-    ]))
+# Tray hosts belong to the desktop. The Plasma and Xfce panels already provide
+# one. xfce4-statusnotifier-plugin was merged into xfce4-panel 4.16.
+RECOMMENDS = ' '.join([
+        '(gnome-shell-extension-appindicator if gnome-shell)',
+    ])
+# With neither indicator library installed, dnf would pick the legacy one.
+SUGGESTS  = ' '.join([
+        'libayatana-appindicator-gtk3',
+    ])
 
 SOURCES = [
     'src',
@@ -102,65 +118,49 @@ SOURCES = [
     'README.md',
     'share',
 ]
+outdir.mkdir(parents=True, exist_ok=True)
 SOURCECODE = outdir / f'openvpn3-indicator-{VERSION_SIMPLE}.tar.gz'
-source_run = subprocess.run(['tar', '--create', '--auto-compress', '--file', SOURCECODE, '--transform', f'flags=r;s|^|openvpn3-indicator-{VERSION_SIMPLE}/|', '--directory', str(gitdir) ] + SOURCES)
+subprocess.run(['tar', '--create', '--auto-compress', '--file', SOURCECODE, '--transform', f'flags=r;s|^|openvpn3-indicator-{VERSION_SIMPLE}/|', '--directory', str(gitdir)] + SOURCES, check=True)
 
 PREP = '\n'.join([
-        '%setup'
+        '%setup -q'
     ])
 
 BUILD = '\n'.join([
-        f'make VERSION={VERSION} '+'DESTDIR=%{buildroot} BINDIR=%{_bindir} DATADIR=%{_datadir} HARDCODE_PYTHON=/usr/bin/python3 all',
+        f'make VERSION={VERSION} HARDCODE_PYTHON=/usr/bin/python3 all',
     ])
 
 INSTALL = '\n'.join([
-        f'make VERSION={VERSION} '+'DESTDIR=%{buildroot} BINDIR=%{_bindir} DATADIR=%{_datadir} package',
-    ] + [
+        f'make VERSION={VERSION} '+'DESTDIR=%{buildroot} BINDIR=%{_bindir} DATADIR=%{_datadir} HARDCODE_PYTHON=/usr/bin/python3 package',
+        'mv %{buildroot}' + MIME_DIR + '/application-x-openvpn-profile.xml '
+        '%{buildroot}' + MIME_DIR + '/%{name}.xml',
+    ])
+
+CHECK = '\n'.join([
         'desktop-file-validate %{buildroot}%{_datadir}/'+path for path in APPS
-    ])
-
-POST = '\n'.join([
-        'touch --no-create %{_datadir}/icons/'+theme+' || :' for theme in ICON_THEMES
     ] + [
-        'xdg-mime install --mode system %{_datadir}/'+mime for mime in MIMES
+        'desktop-file-validate %{buildroot}%{_sysconfdir}/xdg/autostart/%{name}.desktop',
     ])
 
-POSTTRANS = '\n'.join([
-        'update-desktop-database %{_datadir}/applications || :',
-        'update-mime-database %{_datadir}/mime || :',
-        'glib-compile-schemas %{_datadir}/glib-2.0/schemas || :',
-    ] + [
-        'gtk-update-icon-cache --silent %{_datadir}/icons/'+theme+' || :' for theme in ICON_THEMES
-    ])
-
-PREUN = '\n'.join([
-        'xdg-mime uninstall --mode system %{_datadir}/'+mime for mime in MIMES
-    ])
-
-POSTUN = '\n'.join([
-        'update-desktop-database %{_datadir}/applications || :',
-        'update-mime-database %{_datadir}/mime || :',
-        'glib-compile-schemas %{_datadir}/glib-2.0/schemas || :',
-    ] + [
-        'touch --no-create %{_datadir}/icons/'+theme+' || :' for theme in ICON_THEMES
-    ] + [
-        'gtk-update-icon-cache --silent %{_datadir}/icons/'+theme+' || :' for theme in ICON_THEMES
-    ])
-
+# RPM owns the files. The providers of the desktop caches run file triggers.
 FILES = '\n'.join([
         '%license LICENSE',
         '%doc README.md',
         '%{_bindir}/%{name}',
-        '/etc/xdg/autostart/%{name}.desktop'
+        # An administrator can edit the entry, for example to turn autostart off.
+        '%config(noreplace) %{_sysconfdir}/xdg/autostart/%{name}.desktop',
+        MIME_DIR + '/%{name}.xml',
     ] + [
-        '%{_datadir}/'+path for path in APPS + ICONS + MIMES + SCHEMAS
+        '%{_datadir}/'+path for path in APPS + ICONS + SCHEMAS
     ] + [
         '%{_datadir}/'+path+'.gz' for path in MANS
     ])
 
 
-changelog_run = subprocess.run(['git', '-C', str(gitdir), 'log', '-n', '1', '--format=format:* %cd %an <%ae> - '+VERSION+'-'+re.sub(r'%','%%',RELEASE)+'%n- %s%b%n', '--date=format-local:%a %b %d %Y'], capture_output=True)
-CHANGELOG = str(changelog_run.stdout, 'utf-8').strip()
+changelog_run = subprocess.run(['git', '-C', str(gitdir), 'log', '-n', '1', '--format=format:* %cd %an <%ae>%n- %s', '--date=format-local:%a %b %d %Y'], capture_output=True, check=True)
+# RPM expands macros in %changelog, so escape the text that comes from the commit.
+changelog_header, changelog_entry = str(changelog_run.stdout, 'utf-8').replace('%', '%%').split('\n', 1)
+CHANGELOG = f'{changelog_header} - {VERSION_SIMPLE}-{RELEASE}\n{changelog_entry}'.strip()
 
 (outdir / 'openvpn3-indicator.spec').write_text(f'''
 Name: {NAME}
@@ -173,7 +173,8 @@ BuildArch: {BUILDARCH}
 BuildRequires: {BUILDREQUIRES}
 Requires: {REQUIRES}
 Recommends: {RECOMMENDS}
-Source: {SOURCECODE}
+Suggests: {SUGGESTS}
+Source: {SOURCECODE.name}
 
 %description
 
@@ -191,21 +192,9 @@ Source: {SOURCECODE}
 
 {INSTALL}
 
-%post
+%check
 
-{POST}
-
-%posttrans
-
-{POSTTRANS}
-
-%preun
-
-{PREUN}
-
-%postun
-
-{POSTUN}
+{CHECK}
 
 %files
 

@@ -3,6 +3,7 @@
 import argparse
 import pathlib
 import subprocess
+import tempfile
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--directory', required=True)
@@ -19,8 +20,12 @@ header = f'#!{args.python}\n'.encode()
 
 binary = subprocess.run(
             ['zip', '-', '--recurse-paths', '-9', '.', ],
-            cwd=directory, stdout=subprocess.PIPE
+            cwd=directory, stdout=subprocess.PIPE, check=True
         ).stdout
 
-executable.write_bytes(header + binary)
-executable.chmod(0o755)
+# Keep the previous executable intact if a build fails or is interrupted.
+with tempfile.TemporaryDirectory(dir=executable.parent, prefix=f'.{executable.name}.') as stage:
+    output = pathlib.Path(stage) / executable.name
+    output.write_bytes(header + binary)
+    output.chmod(0o755)
+    output.replace(executable)
