@@ -210,9 +210,9 @@ class Application(Gtk.Application):
         if options.get('debug', False):
             level = logging.DEBUG
         elif options.get('silent', False):
-            level = logging.INFO
-        elif options.get('verbose', False):
             level = logging.ERROR
+        elif options.get('verbose', False):
+            level = logging.INFO
         logging.basicConfig(level = level)
         return -1
 
