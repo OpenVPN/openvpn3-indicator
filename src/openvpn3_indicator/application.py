@@ -24,7 +24,6 @@ import gettext
 import logging
 import pathlib
 import re
-import sys
 import time
 import traceback
 import webbrowser
@@ -35,13 +34,6 @@ from gi.repository import GLib, GObject, Gtk, Gio
 
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
-try:
-    gi.require_version('AyatanaAppIndicator3', '0.1')
-    from gi.repository import AyatanaAppIndicator3 as AppIndicator3
-except:
-    gi.require_version('AppIndicator3', '0.1')
-    from gi.repository import AppIndicator3
-
 import openvpn3
 
 from openvpn3_indicator.about import APPLICATION_ID, APPLICATION_VERSION, APPLICATION_NAME, APPLICATION_TITLE, APPLICATION_SYSTEM_TAG
@@ -50,7 +42,6 @@ from openvpn3_indicator.multi_indicator import MultiIndicator
 from openvpn3_indicator.multi_notifier import MultiNotifier
 from openvpn3_indicator.credential_store import CredentialStore
 from openvpn3_indicator.dialogs.about import construct_about_dialog
-from openvpn3_indicator.dialogs.system_checks import construct_appindicator_missing_dialog
 from openvpn3_indicator.dialogs.credentials import CredentialsUserInput, construct_credentials_dialog
 from openvpn3_indicator.dialogs.configuration import construct_configuration_select_dialog, construct_configuration_import_dialog, construct_configuration_remove_dialog
 from openvpn3_indicator.dialogs.notification import show_error_dialog, show_warning_notification, show_info_notification
@@ -256,33 +247,8 @@ class Application(Gtk.Application):
         self.info(f'Startup')
         DBusGMainLoop(set_as_default=True)
 
-        bus = dbus.Bus()
-        self.session_bus = bus
-        notifier_fail_count = 0
-        while True:
-            try:
-                bus.get_name_owner('org.kde.StatusNotifierWatcher')
-                break
-            except dbus.exceptions.DBusException:
-                notifier_fail_count += 1
-                if notifier_fail_count > 20:
-                    logging.critical('OpenVPN Indicator requires AppIndicator to run. Please install AppIndicator plugin for your desktop.')
-                    dialog = construct_appindicator_missing_dialog()
-                    dialog.set_visible(True)
-                    dialog.run()
-                    sys.exit(1)
-                else:
-                    time.sleep(0.5)
-
         self.multi_notifier = MultiNotifier(self, f'{APPLICATION_NAME}')
         self.notifiers = dict()
-        self.session_bus.add_signal_receiver(
-            self.on_status_notifier_watcher_owner_changed,
-            signal_name='NameOwnerChanged',
-            dbus_interface='org.freedesktop.DBus',
-            bus_name='org.freedesktop.DBus',
-            arg0='org.kde.StatusNotifierWatcher',
-        )
 
         self.dbus = FollowingBus(dbus.SystemBus())
         self.config_manager = openvpn3.ConfigurationManager(self.dbus)
@@ -349,13 +315,9 @@ class Application(Gtk.Application):
         self.session_dialogs = dict()
         self.session_statuses = dict()
 
-        self.multi_indicator = MultiIndicator(f'{APPLICATION_NAME}')
-        self.default_indicator = self.multi_indicator.new_indicator()
-        self.default_indicator.icon=f'{APPLICATION_NAME}-idle'
-        self.default_indicator.description=f'{APPLICATION_TITLE}'
-        self.default_indicator.title=f'{APPLICATION_TITLE}'
-        self.default_indicator.order_key='0'
-        self.default_indicator.active=True
+        self.multi_indicator = MultiIndicator(APPLICATION_NAME)
+        self.multi_indicator.watch()
+        self.default_indicator = self.multi_indicator.new_indicator(icon=f'{APPLICATION_NAME}-idle', order_key='0')
         self.indicators = dict()
 
         self.last_invalid = time.monotonic()
@@ -384,15 +346,6 @@ class Application(Gtk.Application):
         )
         self.schedule_source = GLib.timeout_add(1000, self.on_schedule)
         self.hold()
-
-    def on_status_notifier_watcher_owner_changed(self, name, old_owner, new_owner):
-        old_owner = str(old_owner)
-        new_owner = str(new_owner)
-        self.info(f'StatusNotifierWatcher owner changed from {old_owner or "<none>"} to {new_owner or "<none>"}')
-        if not new_owner:
-            return
-        self.multi_indicator.reset()
-        self.invalid_ui = True
 
     def refresh_ui(self):
         if self.invalid_ui:
@@ -424,17 +377,22 @@ class Application(Gtk.Application):
             for session_id, notifier in self.notifiers.items():
                 if session_id not in new_notifiers:
                     notifier.close()
-            if len(new_indicators) == 0:
-                self.default_indicator.active = True
-                #TODO: Change icon, description, etc. Based on what?
-                self.default_indicator.menu = self.construct_idle_menu()
-            else:
-                self.default_indicator.active = False
+            # Startup lists even busy profiles. Legacy selections require a unique name.
+            profiles = tuple(
+                (path, label, not self.config_sessions[path], label in self.unique_config_ids)
+                for path, label in self.config_labels.items()
+            )
+            menu_key = profiles, self.settings.get_string('startup-action')
+            self.default_indicator.active = not new_indicators
+            if self.default_indicator.active:
+                self.default_indicator.update_menu(menu_key, self.construct_idle_menu)
             self.indicators = new_indicators
             for session_id, indicator in self.indicators.items():
-                if session_id is not None:
-                    #TODO: Change icon, description, etc. based on status
-                    indicator.menu = self.construct_session_menu(session_id)
+                key = (
+                    menu_key, session_id, self.get_session_name(session_id),
+                    self.session_menu_actions(session_id),
+                )
+                indicator.update_menu(key, self.construct_session_menu, session_id)
             self.multi_indicator.update()
             self.notifiers = new_notifiers
             self.invalid_ui = False
@@ -587,33 +545,24 @@ class Application(Gtk.Application):
         menu.append(menu_item)
         return menu
 
+    def session_menu_actions(self, session_id):
+        status = self.session_statuses[session_id]
+        actions = []
+        if status['major'] == openvpn3.StatusMajor.CONNECTION:
+            if status['minor'] == openvpn3.StatusMinor.CONN_CONNECTED:
+                actions.append((gettext.gettext('Pause'), self.action_session_pause))
+            elif status['minor'] == openvpn3.StatusMinor.CONN_PAUSED:
+                actions.append((gettext.gettext('Resume'), self.action_session_resume))
+        actions.append((gettext.gettext('Restart'), self.action_session_restart))
+        actions.append((gettext.gettext('Disconnect'), self.action_session_disconnect))
+        return tuple(actions)
+
     def construct_menu_session(self, session_id):
         menu = Gtk.Menu()
-        status = self.session_statuses[session_id]
-        major = status['major']
-        minor = status['minor']
-        menu_item = Gtk.MenuItem.new_with_label(self.get_session_name(session_id))
-        menu.append(menu_item)
-
-        if False: #TODO: When does it make sense to allow explicit Connect?
-            menu_item = Gtk.MenuItem.new_with_label(gettext.gettext('Connect'))
-            menu_item.connect('activate', self.action_session_connect, session_id)
-            menu.append(menu_item)
-        if openvpn3.StatusMajor.CONNECTION == major and openvpn3.StatusMinor.CONN_CONNECTED == minor:
-            menu_item = Gtk.MenuItem.new_with_label(gettext.gettext('Pause'))
-            menu_item.connect('activate', self.action_session_pause, session_id)
-            menu.append(menu_item)
-        if openvpn3.StatusMajor.CONNECTION == major and openvpn3.StatusMinor.CONN_PAUSED == minor:
-            menu_item = Gtk.MenuItem.new_with_label(gettext.gettext('Resume'))
-            menu_item.connect('activate', self.action_session_resume, session_id)
-            menu.append(menu_item)
-        if True:
-            menu_item = Gtk.MenuItem.new_with_label(gettext.gettext('Restart'))
-            menu_item.connect('activate', self.action_session_restart, session_id)
-            menu.append(menu_item)
-        if True:
-            menu_item = Gtk.MenuItem.new_with_label(gettext.gettext('Disconnect'))
-            menu_item.connect('activate', self.action_session_disconnect, session_id)
+        menu.append(Gtk.MenuItem.new_with_label(self.get_session_name(session_id)))
+        for label, callback in self.session_menu_actions(session_id):
+            menu_item = Gtk.MenuItem.new_with_label(label)
+            menu_item.connect('activate', callback, session_id)
             menu.append(menu_item)
         return menu
 
