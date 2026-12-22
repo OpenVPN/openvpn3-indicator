@@ -313,7 +313,9 @@ class Application(Gtk.Application):
                     session_id = str(session.GetPath())
                     if session_id not in self.sessions:
                         new_sessions[session_id] = session
-                        session.StatusChangeCallback(lambda major, minor, message: self.on_session_event(session_id, major, minor, message))
+                        session.StatusChangeCallback(
+                            lambda major, minor, message, session_id=session_id: self.on_session_event(session_id, major, minor, message)
+                        )
                         new_session_ids.add(session_id)
                     else:
                         new_sessions[session_id] = self.sessions[session_id]
