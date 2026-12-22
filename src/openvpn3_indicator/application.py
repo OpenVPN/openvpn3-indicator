@@ -1015,9 +1015,14 @@ class Application(Gtk.Application):
             return
         try:
             self.sessions[session_id].Disconnect()
-        except: #TODO: Catch only expected exceptions
-            self.debug(traceback.format_exc())
-            pass
+        except BACKEND_ERRORS:
+            # Disconnect invalidates the Python proxy even when D-Bus fails.
+            # Without a subscription the next refresh uses the newly listed proxy.
+            self.invalid_sessions = True
+            unsubscribe = self.session_subscriptions.pop(session_id, None)
+            if unsubscribe is not None:
+                unsubscribe()
+            self.warning('Could not confirm disconnection', notify=True, exc_info=True)
 
     def on_config_import(self, name, path):
         self.info(f'Import Config {name} {path}')
