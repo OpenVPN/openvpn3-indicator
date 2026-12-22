@@ -287,7 +287,7 @@ class Application(Gtk.Application):
         self.dbus = FollowingBus(dbus.SystemBus())
         self.config_manager = openvpn3.ConfigurationManager(self.dbus)
         self.session_manager = openvpn3.SessionManager(self.dbus)
-        # Keep one subscription even when the manager proxy is replaced.
+        # Keep one removable subscription across session manager restarts.
         self.session_manager_match = self.dbus.add_signal_receiver(
             self.on_session_manager_event,
             signal_name='SessionManagerEvent',
@@ -697,9 +697,8 @@ class Application(Gtk.Application):
         self.invalid_sessions = True
 
     def on_session_manager_event(self, path, event_type, owner):
-        event = openvpn3.SessionManagerEvent(path, event_type, owner)
-        self.info(f'Session Manager Event {event}')
         self.invalid_sessions = True
+        self.info(f'Session Manager Event {event_type} for {path}, owner {owner}')
 
     def on_network_manager_event(self, event):
         self.info(f'Network Manager Event {event}')
