@@ -75,6 +75,21 @@ UNKNOWN_STATUS = {
 }
 
 
+class FollowingBus:
+    """Let OpenVPN managers and profiles follow their D-Bus service names."""
+    def __init__(self, bus):
+        self._bus = bus
+
+    def get_object(self, bus_name, object_path, **kwargs):
+        # Session proxies must send LogForward(False) only to their original owner.
+        if bus_name == 'net.openvpn.v3.configuration' or object_path == '/net/openvpn/v3/sessions':
+            kwargs.setdefault('follow_name_owner_changes', True)
+        return self._bus.get_object(bus_name, object_path, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._bus, name)
+
+
 def read_session_status(session_id, session):
     """Return None for a vanished session and UNKNOWN_STATUS for a failed read."""
     try:
@@ -151,6 +166,7 @@ class Application(Gtk.Application):
         self.settings = Gio.Settings.new(APPLICATION_ID)
         self.schedule_source = None
         self.session_manager_match = None
+        self.session_manager_watch = None
         self.add_main_option('version', ord('V'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show version and exit", None)
         self.add_main_option('verbose', ord('v'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show more info", None)
         self.add_main_option('debug', ord('d'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show debug info", None)
@@ -194,6 +210,9 @@ class Application(Gtk.Application):
         if self.schedule_source is not None:
             GLib.source_remove(self.schedule_source)
             self.schedule_source = None
+        if self.session_manager_watch is not None:
+            self.session_manager_watch.cancel()
+            self.session_manager_watch = None
         if self.session_manager_match is not None:
             self.session_manager_match.remove()
             self.session_manager_match = None
@@ -236,7 +255,7 @@ class Application(Gtk.Application):
             arg0='org.kde.StatusNotifierWatcher',
         )
 
-        self.dbus = dbus.SystemBus()
+        self.dbus = FollowingBus(dbus.SystemBus())
         self.config_manager = openvpn3.ConfigurationManager(self.dbus)
         self.session_manager = openvpn3.SessionManager(self.dbus)
         # Keep one subscription even when the manager proxy is replaced.
@@ -332,6 +351,9 @@ class Application(Gtk.Application):
         if self.startup_config_id or self.startup_config_name:
             self.info(f'Startup configuration set to {self.startup_config_id or self.startup_config_name}')
 
+        self.session_manager_watch = self.dbus.watch_name_owner(
+            'net.openvpn.v3.sessions', self.on_session_manager_owner_changed,
+        )
         self.schedule_source = GLib.timeout_add(1000, self.on_schedule)
         self.hold()
 
@@ -409,11 +431,12 @@ class Application(Gtk.Application):
             previous = UNKNOWN_STATUS
             unsubscribe = None
             if session_id in self.sessions:
-                session = self.sessions[session_id]
                 previous = self.session_statuses[session_id]
                 unsubscribe = self.session_subscriptions.get(session_id)
             subscribed = unsubscribe is not None
-            if not subscribed:
+            if subscribed:
+                session = self.sessions[session_id]
+            else:
                 unsubscribe = subscribe_session(
                     self.dbus, session, session_id,
                     lambda major, minor, message, session_id=session_id: self.on_session_event(session_id, major, minor, message),
@@ -641,6 +664,15 @@ class Application(Gtk.Application):
             notifier.body = self.session_description(session_id)
             notifier.timespan = 3
             notifier.active = True
+
+    def on_session_manager_owner_changed(self, owner):
+        if not owner:
+            return
+        # A new owner needs fresh status forwarding even for a known path.
+        for unsubscribe in self.session_subscriptions.values():
+            unsubscribe()
+        self.session_subscriptions.clear()
+        self.invalid_sessions = True
 
     def on_session_manager_event(self, path, event_type, owner):
         event = openvpn3.SessionManagerEvent(path, event_type, owner)
