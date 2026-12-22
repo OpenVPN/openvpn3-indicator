@@ -150,6 +150,7 @@ class Application(Gtk.Application):
             )
         self.settings = Gio.Settings.new(APPLICATION_ID)
         self.schedule_source = None
+        self.session_manager_match = None
         self.add_main_option('version', ord('V'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show version and exit", None)
         self.add_main_option('verbose', ord('v'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show more info", None)
         self.add_main_option('debug', ord('d'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show debug info", None)
@@ -193,6 +194,9 @@ class Application(Gtk.Application):
         if self.schedule_source is not None:
             GLib.source_remove(self.schedule_source)
             self.schedule_source = None
+        if self.session_manager_match is not None:
+            self.session_manager_match.remove()
+            self.session_manager_match = None
         for unsubscribe in getattr(self, 'session_subscriptions', {}).values():
             unsubscribe()
         if hasattr(self, 'multi_indicator'):
@@ -235,7 +239,14 @@ class Application(Gtk.Application):
         self.dbus = dbus.SystemBus()
         self.config_manager = openvpn3.ConfigurationManager(self.dbus)
         self.session_manager = openvpn3.SessionManager(self.dbus)
-        self.session_manager.SessionManagerCallback(self.on_session_manager_event)
+        # Keep one subscription even when the manager proxy is replaced.
+        self.session_manager_match = self.dbus.add_signal_receiver(
+            self.on_session_manager_event,
+            signal_name='SessionManagerEvent',
+            dbus_interface='net.openvpn.v3.sessions',
+            bus_name='net.openvpn.v3.sessions',
+            path='/net/openvpn/v3/sessions',
+        )
 
         # Detect if the config manager version is v21 or newer
         # TODO: This can be simplified once the openvpn3 module provides
@@ -631,13 +642,10 @@ class Application(Gtk.Application):
             notifier.timespan = 3
             notifier.active = True
 
-    def on_session_manager_event(self, event):
+    def on_session_manager_event(self, path, event_type, owner):
+        event = openvpn3.SessionManagerEvent(path, event_type, owner)
         self.info(f'Session Manager Event {event}')
-        event_type = event.GetType()
-        if openvpn3.SessionManagerEventType.SESS_CREATED == event_type:
-            self.invalid_sessions = True
-        elif openvpn3.SessionManagerEventType.SESS_DESTROYED == event_type:
-            self.invalid_sessions = True
+        self.invalid_sessions = True
 
     def on_network_manager_event(self, event):
         self.info(f'Network Manager Event {event}')
