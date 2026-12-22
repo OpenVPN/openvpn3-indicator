@@ -155,8 +155,6 @@ def construct_configuration_remove_dialog(name, on_remove=None, on_cancel=None):
 
     dialog.connect('destroy', on_dialog_destroy)
     dialog.connect('response', on_dialog_response)
-    default = dialog.get_widget_for_response(response_id=Gtk.ResponseType.OK)
-    default.set_can_default(True)
-    default.grab_default()
+    dialog.set_default_response(Gtk.ResponseType.CANCEL)
     dialog.show_all()
     return dialog
