@@ -149,6 +149,7 @@ class Application(Gtk.Application):
             flags=Gio.ApplicationFlags.HANDLES_OPEN,
             )
         self.settings = Gio.Settings.new(APPLICATION_ID)
+        self.schedule_source = None
         self.add_main_option('version', ord('V'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show version and exit", None)
         self.add_main_option('verbose', ord('v'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show more info", None)
         self.add_main_option('debug', ord('d'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show debug info", None)
@@ -189,6 +190,9 @@ class Application(Gtk.Application):
 
     def on_shutdown(self, application):
         self.info('Shutdown')
+        if self.schedule_source is not None:
+            GLib.source_remove(self.schedule_source)
+            self.schedule_source = None
         for unsubscribe in getattr(self, 'session_subscriptions', {}).values():
             unsubscribe()
         if hasattr(self, 'multi_indicator'):
@@ -317,7 +321,7 @@ class Application(Gtk.Application):
         if self.startup_config_id or self.startup_config_name:
             self.info(f'Startup configuration set to {self.startup_config_id or self.startup_config_name}')
 
-        GLib.timeout_add(1000, self.on_schedule)
+        self.schedule_source = GLib.timeout_add(1000, self.on_schedule)
         self.hold()
 
     def on_status_notifier_watcher_owner_changed(self, name, old_owner, new_owner):
@@ -828,6 +832,15 @@ class Application(Gtk.Application):
             self.action_session_disconnect(None, session_id)
 
     def on_schedule(self):
+        try:
+            self.refresh_scheduled_state()
+        except Exception:
+            self.invalid_sessions = True
+            self.invalid_ui = True
+            self.warning('Scheduled refresh failed, retrying', exc_info=True)
+        return GLib.SOURCE_CONTINUE
+
+    def refresh_scheduled_state(self):
         self.debug(f'Schedule')
         if self.last_invalid + 30 < time.monotonic():
             self.debug('Forced refresh of sessions')
@@ -845,7 +858,6 @@ class Application(Gtk.Application):
                 self.action_config_connect(None, config_id)
             self.startup_config_id = None
             self.startup_config_name = None
-        GLib.timeout_add(1000, self.on_schedule)
 
     def action_config_connect(self, _object, config_id):
         self.info(f'Connect Config {config_id}')
