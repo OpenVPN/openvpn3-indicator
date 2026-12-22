@@ -781,10 +781,10 @@ class Application(Gtk.Application):
         for key, value in credentials.items():
             store[key] = value
 
-    def store_clear_credentials(self, config_id, credentials_keys):
+    def store_clear_credentials(self, config_id, credentials_keys=None):
         store = self.credential_store[config_id]
         for key in store.keys():
-            if key in credentials_keys:
+            if credentials_keys is None or key in credentials_keys:
                 del store[key]
 
     def store_get_credentials(self, config_id):
@@ -935,6 +935,20 @@ class Application(Gtk.Application):
             self.debug(traceback.format_exc())
             pass
 
+    def forget_config(self, config_id):
+        action = self.settings.get_string('startup-action')
+        kind, _, name = action.partition(':')
+        if action == f'STARTID:{config_id}' or (
+                kind == 'STARTNAME' and self.unique_config_ids.get(name) == config_id):
+            self.settings.reset('startup-action')
+        if self.settings.get_string('most-recent-configuration-id') == config_id:
+            self.settings.reset('most-recent-configuration-id')
+
+        if self.startup_config_id == config_id or self.unique_config_ids.get(self.startup_config_name) == config_id:
+            self.startup_config_id = None
+            self.startup_config_name = None
+        self.store_clear_credentials(config_id)
+
     def action_config_remove(self, _object, config_id):
         self.info(f'Remove Config {config_id}')
         if config_id not in self.configs:
@@ -943,8 +957,13 @@ class Application(Gtk.Application):
             def on_remove():
                 if config_id not in self.configs:
                     return
-                self.configs[config_id].Remove()
+                try:
+                    self.configs[config_id].Remove()
+                except BACKEND_ERRORS:
+                    self.warning('Failed to remove configuration', notify=True, exc_info=True)
+                    return
                 self.invalid_sessions = True
+                self.forget_config(config_id)
             dialog = construct_configuration_remove_dialog(name=self.get_config_name(config_id), on_remove=on_remove)
             dialog.set_visible(True)
         except: #TODO: Catch only expected exceptions
