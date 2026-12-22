@@ -50,7 +50,6 @@ class MultiNotifier():
         self._identifier = identifier
         self._application = application
         self._notifiers = dict()
-        self._pending = list()
         self.default_icon = f'{APPLICATION_NAME}'
         self.default_title = f'{APPLICATION_TITLE}'
         self.default_body = None
@@ -80,6 +79,7 @@ class MultiNotifier():
             self._parent = parent
             self._identifier = identifier
             self._active = active
+            self._closing = False
             self._icon = icon or self.parent.default_icon
             self._title = title or self.parent.default_title
             self._body = body or self.parent.default_body
@@ -170,6 +170,10 @@ class MultiNotifier():
 
     def new_notifier(self, identifier=None, **kwargs):
         identifier = self.sub_identifier(identifier or str(uuid.uuid4()))
+        previous = self._notifiers.get(identifier)
+        if previous is not None:
+            previous.active = False
+            previous.close()
         notifier = self.Notifier(self, identifier=identifier, **kwargs)
         self._notifiers[identifier] = notifier
         logging.debug(f'Created Notifier {identifier}')
@@ -177,16 +181,19 @@ class MultiNotifier():
             self.invalidate()
         return notifier
     def del_notifier(self, notifier):
-        if notifier.parent == self:
-            if notifier.identifier in self._notifiers:
-                if notifier.active:
-                    self._pending.append(notifier)
-                del self._notifiers[notifier.identifier]
-                logging.debug(f'Destroyed Notifier {notifier.identifier}')
-            notifier._parent = None
+        if self._notifiers.get(notifier.identifier) is not notifier:
+            return
+        if notifier.active and notifier.timespan:
+            # Keep the final session status attached until it can be withdrawn.
+            notifier._closing = True
+            return
+        notifier.active = False
+        del self._notifiers[notifier.identifier]
+        notifier._parent = None
+        logging.debug(f'Destroyed Notifier {notifier.identifier}')
 
     def commit_notifier(self, notifier):
-        if notifier.timeout is not None and notifier.timeout < time.monotonic():
+        if notifier.timeout is not None and notifier.timeout <= time.monotonic():
             notifier.active = False
         if notifier.active and notifier.sent is None:
             send_description = (notifier.icon, notifier.title, notifier.body, notifier.category, notifier.priority)
@@ -209,22 +216,15 @@ class MultiNotifier():
                 if notifier.priority is not None:
                     target.set_priority(notifier.priority)
                 self.application.send_notification(notifier.identifier, target)
-        if not notifier.active and notifier.sent is not None:
-            notifier._sent = None
-            notifier._timeout = None
-            self.application.withdraw_notification(notifier.identifier)
 
     def update(self):
-        for notifier in self._notifiers.values():
+        for notifier in list(self._notifiers.values()):
             self.commit_notifier(notifier)
-        new_pending = list()
-        for notifier in self._pending:
-            self.commit_notifier(notifier)
-            if notifier.active:
-                new_pending.append(notifier)
-        self._pending = new_pending
+            if notifier._closing and not notifier.active:
+                notifier.close()
         self.invalid = False
 
     def close(self):
         for notifier in list(self._notifiers.values()):
+            notifier.active = False
             notifier.close()

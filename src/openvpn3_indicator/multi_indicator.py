@@ -84,6 +84,10 @@ class MultiIndicator():
         self._check_source = None
         self._pending = None
 
+    @property
+    def ready(self):
+        return self._ready
+
     def watch(self):
         """Wait for a tray host without blocking the GTK main loop."""
         if self._watch is not None:

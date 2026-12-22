@@ -20,11 +20,32 @@
 # If not, see <https://www.gnu.org/licenses/>.
 #
 
+import gettext
+
 import gi
 gi.require_version('Gtk', '3.0')
 from gi.repository import GLib, GObject, Gtk, Gio
 
 from openvpn3_indicator.about import APPLICATION_NAME, APPLICATION_TITLE, APPLICATION_VERSION, APPLICATION_AUTHORS, APPLICATION_URL, APPLICATION_DESCRIPTION_SHORT
+
+
+def construct_tray_missing_dialog():
+    dialog = Gtk.MessageDialog(
+        title=APPLICATION_TITLE,
+        icon_name=APPLICATION_NAME,
+        message_type=Gtk.MessageType.WARNING,
+        text=gettext.gettext('OpenVPN3 Indicator cannot show its tray icon'),
+        secondary_text=gettext.gettext(
+            'Enable system tray support in your desktop settings. On GNOME, enable the '
+            'AppIndicator extension. The icon will appear when the tray is available.'
+        ),
+    )
+    dialog.add_buttons(
+        gettext.gettext('Quit Indicator'), Gtk.ResponseType.REJECT,
+        gettext.gettext('Keep Running'), Gtk.ResponseType.CLOSE,
+    )
+    dialog.set_default_response(Gtk.ResponseType.CLOSE)
+    return dialog
 
 
 def construct_appindicator_missing_dialog():

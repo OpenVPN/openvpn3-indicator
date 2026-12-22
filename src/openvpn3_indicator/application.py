@@ -45,6 +45,7 @@ from openvpn3_indicator.dialogs.about import construct_about_dialog
 from openvpn3_indicator.dialogs.credentials import CredentialsUserInput, construct_credentials_dialog
 from openvpn3_indicator.dialogs.configuration import construct_configuration_select_dialog, construct_configuration_import_dialog, construct_configuration_remove_dialog
 from openvpn3_indicator.dialogs.notification import show_error_dialog, show_warning_notification, show_info_notification
+from openvpn3_indicator.dialogs.system_checks import construct_tray_missing_dialog
 from openvpn3_indicator.status import get_status_icon, get_status_description
 
 
@@ -183,6 +184,7 @@ class Application(Gtk.Application):
             )
         self.settings = Gio.Settings.new(APPLICATION_ID)
         self.schedule_source = None
+        self.tray_dialog = None
         self.session_manager_match = None
         self.session_manager_watch = None
         self.add_main_option('version', ord('V'), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Show version and exit", None)
@@ -216,6 +218,35 @@ class Application(Gtk.Application):
 
     def on_activate(self, data):
         self.info(f'Activate')
+        self.check_tray(activate=True)
+
+    def check_tray(self, *, activate=False):
+        if self.multi_indicator.ready:
+            # Only warn automatically at login, never on a later lock or suspend.
+            self.tray_warning_at = None
+            if self.tray_dialog is not None:
+                self.tray_dialog.destroy()
+                self.tray_dialog = None
+            return
+
+        if self.tray_warning_at is not None:
+            if time.monotonic() < self.tray_warning_at:
+                return
+            self.tray_warning_at = None
+        elif not activate:
+            return
+
+        def on_response(dialog, response):
+            self.tray_dialog = None
+            dialog.destroy()
+            if response == Gtk.ResponseType.REJECT:
+                self.action_quit(None)
+
+        if self.tray_dialog is None:
+            self.warning('No desktop tray available for OpenVPN3 Indicator')
+            self.tray_dialog = construct_tray_missing_dialog()
+            self.tray_dialog.connect('response', on_response)
+        self.tray_dialog.present()
 
     def on_open(self, application, files, n_files, hint):
         self.info(f'Open {n_files} {hint}')
@@ -225,6 +256,9 @@ class Application(Gtk.Application):
 
     def on_shutdown(self, application):
         self.info('Shutdown')
+        if self.tray_dialog is not None:
+            self.tray_dialog.destroy()
+            self.tray_dialog = None
         if self.schedule_source is not None:
             GLib.source_remove(self.schedule_source)
             self.schedule_source = None
@@ -317,6 +351,7 @@ class Application(Gtk.Application):
 
         self.multi_indicator = MultiIndicator(APPLICATION_NAME)
         self.multi_indicator.watch()
+        self.tray_warning_at = time.monotonic() + 10
         self.default_indicator = self.multi_indicator.new_indicator(icon=f'{APPLICATION_NAME}-idle', order_key='0')
         self.indicators = dict()
 
@@ -858,6 +893,7 @@ class Application(Gtk.Application):
 
     def on_schedule(self):
         try:
+            self.check_tray()
             self.refresh_scheduled_state()
         except Exception:
             self.invalid_sessions = True
