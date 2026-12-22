@@ -638,7 +638,7 @@ class Application(Gtk.Application):
         self.notify_session_change(session_id)
 
     def action_auth_url(self, _object, session_id, url):
-        webbrowser.open_new(url)
+        webbrowser.open(url)
 
     def store_set_credentials(self, config_id, credentials):
         store = self.credential_store[config_id]
