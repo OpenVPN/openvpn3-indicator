@@ -7,8 +7,8 @@
                 Set the startup action.
                 Set to empty value to take no action on startup.
                 Set to "RESTART" to start the most recently started configuration on startup.
-                Set to "STARTID:{id}" to start a configuration with specific id on startup.
-                Set to "STARTNAME:{name}" to start a configuration with specific name on startup.
+                Set to "STARTID:{id}" to start a configuration by its full D-Bus path.
+                The legacy setting "STARTNAME:{name}" starts a configuration only if exactly one has that name.
             </description>
             <default>''</default>
         </key>

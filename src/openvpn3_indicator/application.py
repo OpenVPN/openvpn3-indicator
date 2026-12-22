@@ -146,6 +146,38 @@ def subscribe_session(bus, session, session_id, callback):
     return unsubscribe
 
 
+def index_configurations(configs):
+    """Build ordered menu labels and resolve only unambiguous legacy names."""
+    by_name = {}
+    for config_id, config in configs.items():
+        name = str(config.GetConfigName())
+        by_name.setdefault(name, []).append(config_id)
+
+    def import_order(config_id):
+        try:
+            timestamp = configs[config_id].GetProperty('import_timestamp')
+        except BACKEND_ERRORS:
+            timestamp = 0
+        # Unknown times sort first. IDs break ties within the same second.
+        return (timestamp, config_id)
+
+    labels = {}
+    unique_ids = {}
+    for name, ids in sorted(by_name.items()):
+        if len(ids) == 1:
+            labels[ids[0]] = name
+            unique_ids[name] = ids[0]
+            continue
+        # Reserve literal profile names such as "Work (1)".
+        number = 1
+        for config_id in sorted(ids, key=import_order):
+            while f'{name} ({number})' in by_name:
+                number += 1
+            labels[config_id] = f'{name} ({number})'
+            number += 1
+    return labels, unique_ids
+
+
 ###
 #
 # Application
@@ -309,8 +341,8 @@ class Application(Gtk.Application):
         self.sessions = dict()
         self.session_subscriptions = dict()
         self.sessions_connected = set()
-        self.config_names = dict()
-        self.name_configs = dict()
+        self.config_labels = dict()
+        self.unique_config_ids = dict()
         self.config_sessions = dict()
         self.session_configs = dict()
         self.failed_authentications = set()
@@ -335,14 +367,13 @@ class Application(Gtk.Application):
         try:
             startup_action = self.settings.get_string('startup-action')
             self.debug(f'Startup action: {startup_action}')
+            action, _, value = startup_action.partition(':')
             if startup_action == 'RESTART':
                 self.startup_config_id = self.settings.get_string('most-recent-configuration-id')
-            start_id = re.match(r'STARTID:(?P<id>.*)', startup_action)
-            if start_id:
-                self.startup_config_id = start_id.group('id')
-            start_name = re.match(r'STARTNAME:(?P<name>.*)', startup_action)
-            if start_name:
-                self.startup_config_name = start_name.group('name')
+            elif action == 'STARTID':
+                self.startup_config_id = value
+            elif action == 'STARTNAME':
+                self.startup_config_name = value
         except:
             pass
         if self.startup_config_id or self.startup_config_name:
@@ -468,14 +499,14 @@ class Application(Gtk.Application):
 
         try:
             configs = {str(c.GetPath()): c for c in self.config_manager.FetchAvailableConfigs()}
-            names = {config_id: str(config.GetConfigName()) for config_id, config in configs.items()}
+            labels, unique_ids = index_configurations(configs)
         except BACKEND_ERRORS:
             self.warning('Configuration list refresh failed', exc_info=True)
             self.invalid_sessions = True
         else:
             self.configs = configs
-            self.config_names = names
-            self.name_configs = {name: config_id for config_id, name in names.items()}
+            self.config_labels = labels
+            self.unique_config_ids = unique_ids
 
         config_sessions = {config_id: [] for config_id in self.configs}
         session_configs = {}
@@ -507,7 +538,7 @@ class Application(Gtk.Application):
             self.session_dialogs.pop(session_id).destroy()
 
     def get_config_name(self, config_id):
-        return self.config_names.get(config_id, DEFAULT_CONFIG_NAME)
+        return self.config_labels.get(config_id, DEFAULT_CONFIG_NAME)
 
     def get_session_name(self, session_id):
         return self.get_config_name(self.session_configs.get(session_id, ''))
@@ -534,10 +565,12 @@ class Application(Gtk.Application):
         menu_item = Gtk.MenuItem.new_with_label(menu_title)
         menu_item.connect('activate', self.action_settings_startup, menu_action)
         menu.append(menu_item)
-        for config_name, config_id in sorted(self.name_configs.items()):
-            menu_action = f'STARTNAME:{config_name}'
-            menu_title = gettext.gettext('Start {name}').format(name=config_name)
-            if startup_action == menu_action:
+        for config_id, label in self.config_labels.items():
+            menu_action = f'STARTID:{config_id}'
+            menu_title = gettext.gettext('Start {name}').format(name=label)
+            if startup_action == menu_action or (
+                startup_action == f'STARTNAME:{label}' and self.unique_config_ids.get(label) == config_id
+            ):
                 menu_title += ' ✓'
             menu_item = Gtk.MenuItem.new_with_label(menu_title)
             menu_item.connect('activate', self.action_settings_startup, menu_action)
@@ -588,10 +621,10 @@ class Application(Gtk.Application):
         menu = self.construct_menu_session(session_id)
         menu.append(Gtk.SeparatorMenuItem())
         add_separator = False
-        for config_name, config_id in sorted(self.name_configs.items()):
+        for config_id, label in self.config_labels.items():
             if len(self.config_sessions[config_id]) == 0:
                 config_menu = self.construct_menu_config(config_id)
-                menu_item = Gtk.MenuItem.new_with_label(config_name)
+                menu_item = Gtk.MenuItem.new_with_label(label)
                 menu_item.set_submenu(config_menu)
                 menu.append(menu_item)
                 add_separator = True
@@ -614,22 +647,22 @@ class Application(Gtk.Application):
 
     def construct_idle_menu(self):
         menu = Gtk.Menu()
-        for config_name, config_id in sorted(self.name_configs.items()):
+        for config_id, label in self.config_labels.items():
             session_ids = self.config_sessions[config_id]
             if len(session_ids) > 0:
                 for session_id in session_ids:
                     #TODO: Add some information on session status to menu items (perhaps in the title?)
                     session = self.sessions[session_id]
                     session_menu = self.construct_menu_session(session_id)
-                    menu_item = Gtk.MenuItem.new_with_label(config_name)
+                    menu_item = Gtk.MenuItem.new_with_label(label)
                     menu_item.set_submenu(session_menu)
                     menu.append(menu_item)
             else:
                 config_menu = self.construct_menu_config(config_id)
-                menu_item = Gtk.MenuItem.new_with_label(config_name)
+                menu_item = Gtk.MenuItem.new_with_label(label)
                 menu_item.set_submenu(config_menu)
                 menu.append(menu_item)
-        if len(self.name_configs) > 0:
+        if self.config_labels:
             menu.append(Gtk.SeparatorMenuItem())
         menu_item = Gtk.MenuItem.new_with_label(gettext.gettext('Import Config'))
         menu_item.connect('activate', self.action_config_import)
@@ -895,8 +928,11 @@ class Application(Gtk.Application):
             self.refresh_ui()
         self.multi_notifier.update()
         if not self.invalid_sessions and (self.startup_config_id or self.startup_config_name):
-            config_id = self.startup_config_id or self.name_configs.get(self.startup_config_name, None)
-            if config_id in self.configs and not self.config_sessions[config_id]:
+            config_id = self.startup_config_id or self.unique_config_ids.get(self.startup_config_name)
+            if config_id not in self.configs:
+                target = self.startup_config_id or self.startup_config_name
+                self.warning(f'Skipping missing or ambiguous startup configuration {target!r}')
+            elif not self.config_sessions[config_id]:
                 self.debug(f'Starting config {config_id} as requested in startup settings.')
                 self.action_config_connect(None, config_id)
             self.startup_config_id = None
